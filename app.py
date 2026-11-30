@@ -439,35 +439,33 @@ def filter_by_july_range(docs):
     return kept
 
 
+# Heavy per-lead fields the list pages never read (they have their own popup APIs)
+LEAD_LIST_EXCLUDE = {
+    "AICallTranscript": 0, "AICallHistory": 0, "followupHistory": 0,
+    "AssignmentHistory": 0, "TeamChatSummary": 0, "AICallRequirementsRaw": 0,
+}
+
 def get_filtered_leads(collection_name):
-    """
-    PERF: fast path for the July-2026-onward lead lists.
+    """PERF: heavy fields excluded + 15s cache."""
+    def _compute():
+        now = datetime.utcnow()
+        coll = db[collection_name]
 
-    Docs that already have a DateObj field (real datetime, written on
-    insert by /add-lead, indexed) are fetched with a single indexed Mongo
-    range query — no Python date parsing needed.
+        fast_docs = list(coll.find(
+            {"DateObj": {"$gte": JULY_2026_START, "$lte": now}},
+            LEAD_LIST_EXCLUDE
+        ))
 
-    Docs from before the DateObj migration (missing the field entirely)
-    fall back to the old Python-side parse-and-filter, but only for that
-    shrinking legacy subset — not the whole collection. Run
-    POST /api/admin/backfill-date-obj once to eliminate the fallback path
-    completely; after that this function is a single indexed query.
-    """
-    now = datetime.utcnow()
-    coll = db[collection_name]
+        legacy_docs = list(coll.find({"DateObj": {"$exists": False}}, LEAD_LIST_EXCLUDE))
+        kept_legacy = []
+        for d in legacy_docs:
+            parsed = parse_lead_date(d.get("Date")) or parse_created_at_str(d.get("Created At"))
+            if parsed and JULY_2026_START <= parsed <= now:
+                kept_legacy.append(d)
 
-    fast_docs = list(coll.find({
-        "DateObj": {"$gte": JULY_2026_START, "$lte": now}
-    }))
+        return [serialize_doc(d) for d in (fast_docs + kept_legacy)]
 
-    legacy_docs = list(coll.find({"DateObj": {"$exists": False}}))
-    kept_legacy = []
-    for d in legacy_docs:
-        parsed = parse_lead_date(d.get("Date")) or parse_created_at_str(d.get("Created At"))
-        if parsed and JULY_2026_START <= parsed <= now:
-            kept_legacy.append(d)
-
-    return [serialize_doc(d) for d in (fast_docs + kept_legacy)]
+    return cached(f"filtered_leads:{collection_name}", 15, _compute)
 
 
 def backfill_date_obj(collection_name):
@@ -3067,8 +3065,12 @@ def dashboard_followups():
         candidate_leads = []   # (lead, lead_type, phone)
         phones_needed = set()
 
+        _fu_proj = {"Date": 1, "DateObj": 1, "Phone Number": 1, "LeadType": 1, "Lead Name": 1,
+                    "Name": 1, "AssignTo": 1, "Location Interested In": 1, "Property Location": 1,
+                    "Property Type": 1, "Budget Range": 1, "Expected Price": 1}
+        _fu_query = {"$or": [{"DateObj": {"$gte": JULY_2026_START}}, {"DateObj": {"$exists": False}}]}
         for lead_type, coll_name in collections.items():
-            for lead in db[coll_name].find():
+            for lead in db[coll_name].find(_fu_query, _fu_proj):
                 lead_date = parse_lead_date(lead.get("Date"))
                 if not lead_date or lead_date < JULY_2026_START or lead_date > now:
                     continue
@@ -3238,8 +3240,14 @@ def dashboard_overview():
     qualifying_phones = {}  # normalized "91xxxxxxxxxx" -> leadType
 
     try:
+        _dash_proj = {"Created At": 1, "LeadType": 1, "Location Interested In": 1,
+                      "Property Location": 1, "Operating City": 1, "Phone Number": 1}
+        _dash_query = {}
+        if start is not None:
+            _dash_query = {"Created At": {"$gte": start.strftime("%Y-%m-%d %H:%M:%S"),
+                                          "$lte": end.strftime("%Y-%m-%d %H:%M:%S")}}
         for lead_type, coll_name in collections.items():
-            for lead in db[coll_name].find():
+            for lead in db[coll_name].find(_dash_query, _dash_proj):
                 created_dt = parse_created_at_str(lead.get("Created At"))
 
                 if start is not None:
@@ -3312,7 +3320,8 @@ def dashboard_overview():
         week_end = week_start + timedelta(days=6)
 
         if qualifying_phones:
-            for ed in end_collection.find({"Number": {"$in": list(qualifying_phones.keys())}}):
+            for ed in end_collection.find({"Number": {"$in": list(qualifying_phones.keys())}},
+                                          {"CallHistory": 0, "RecentLogs": 0}):
                 number = ed.get("Number")
                 lead_type = qualifying_phones.get(number, "buying")
 
@@ -3502,7 +3511,8 @@ def dashboard_leads_by_type():
 
         end_data_map = {}
         if phones_needed:
-            for ed in end_collection.find({"Number": {"$in": list(phones_needed)}}):
+            for ed in end_collection.find({"Number": {"$in": list(phones_needed)}},
+                                          {"CallHistory": 0, "RecentLogs": 0}):
                 end_data_map[ed.get("Number")] = ed
 
         out = []
@@ -3593,7 +3603,8 @@ def dashboard_lost_leads():
         # ---- PASS 2: ONE batched query for every endData doc we might need ----
         end_data_map = {}
         if phones_needed:
-            for ed in end_collection.find({"Number": {"$in": list(phones_needed)}}):
+            for ed in end_collection.find({"Number": {"$in": list(phones_needed)}},
+                                          {"CallHistory": 0, "RecentLogs": 0}):
                 end_data_map[ed.get("Number")] = ed
 
         # ---- PASS 3: filter + build output using the in-memory map ----
@@ -4198,7 +4209,8 @@ def api_block_number():
 # ONE-TIME: block + wipe the flooding number. Idempotent, so it's safe on
 # every restart. You can delete this try-block after the first successful run.
 try:
-    block_and_purge_number("+91982440060", reason="Flood: 223 duplicate leads", by="startup-cleanup")
+    if not is_number_blocked("+91982440060"):
+        block_and_purge_number("+91982440060", reason="Flood: 223 duplicate leads", by="startup-cleanup")
 except Exception as _purge_err:
     print(f"[block] startup purge failed: {_purge_err}")
 

@@ -27,4 +27,4 @@ COPY . .
 EXPOSE 8000
 
 # Start Flask with Gunicorn
-CMD ["gunicorn", "--bind", "0.0.0.0:8000", "--workers", "2", "app:app"]
+CMD ["gunicorn", "-k", "gthread", "--workers", "2", "--threads", "8", "--timeout", "180", "--graceful-timeout", "30", "--bind", "0.0.0.0:8000", "app:app"]
