@@ -12543,7 +12543,8 @@ PRAVAAH_AGENT_ID = os.getenv("PRAVAAH_AGENT_ID", "")
 
 AI_CALL_RESULT_MAX_WAIT_SEC = 25 * 60   # max wait for a finished call + summary + recording
 AI_CALL_POLL_INTERVAL_SEC = 12
-AI_CALL_GAP_SECONDS = 20                # pause between one finished lead and the next call
+AI_CALL_GAP_SECONDS = 3                 # wait 3 sec after a finished call before the next one
+AI_CALL_DAILY_LIMIT_DEFAULT = int(os.getenv("AI_CALL_DAILY_LIMIT", "100"))   # editable from the AI Call page                # pause between one finished lead and the next call
 AI_CALL_STALE_MINUTES = 40              # job stuck longer than this (crash/restart) -> failed
 AI_CALL_LOCK_TTL_SEC = 600
 _AI_CALL_OWNER = f"{socket.gethostname()}-{os.getpid()}"
@@ -12579,11 +12580,11 @@ NEW_LEAD_WELCOME_TEXT = (
 )
 NEW_LEAD_WELCOME_TEXT_OFFHOURS = (
     "Thank you for contacting Nisha Homes 🙏\n\n"
-    "Our virtual assistant will contact you soon, during business hours (9:00 AM – 7:00 PM IST).\n\n"
+    "Our virtual assistant will contact you soon, during business hours (9:00 AM – 6:00 PM IST).\n\n"
     "🌐 https://nishahomes.com"
 )
-AI_CALL_START_HOUR = int(os.getenv("AI_CALL_START_HOUR", "9"))     # Pravaah only accepts calls 09:00-19:00 IST
-AI_CALL_END_HOUR = int(os.getenv("AI_CALL_END_HOUR", "19"))
+AI_CALL_START_HOUR = int(os.getenv("AI_CALL_START_HOUR", "9"))     # calls only from 9:00 AM IST
+AI_CALL_END_HOUR = int(os.getenv("AI_CALL_END_HOUR", "18"))        # ...until 6:00 PM IST (no evening / night calls)
 
 
 def is_within_ai_call_hours():
@@ -12614,7 +12615,8 @@ def auto_queue_ai_call(coll_name, lead_id, source="new-lead", delay_seconds=0, a
     """Puts a freshly-added lead into the AI call queue. Never raises.
     The worker places calls strictly one at a time, only inside calling hours."""
     try:
-        if not AI_CALL_AUTO_ON_NEW_LEAD:
+        _cfg = settings_collection.find_one({"_id": "ai_calling"}) or {}
+        if not _cfg.get("autoNewLeads", AI_CALL_AUTO_ON_NEW_LEAD):
             return False
         if not PRAVAAH_API_KEY:
             print("[ai-call] PRAVAAH_API_KEY not set - lead not queued")
@@ -12641,7 +12643,7 @@ def auto_queue_ai_call(coll_name, lead_id, source="new-lead", delay_seconds=0, a
             "leadId": str(lead_id), "collection": coll_name,
             "name": doc.get("Lead Name") or doc.get("Name") or "",
             "phone10": p10, "status": "queued",
-            "autoQueued": True, "queuedBy": f"Auto ({source})",
+            "autoQueued": True, "queuedBy": f"Auto ({source})", "priority": 1, "priority": 1,
             "allowedTypes": sorted(allowed_types) if allowed_types is not None else None,
             "runAfter": now + timedelta(seconds=delay_seconds),
             "createdAt": now, "updatedAt": now
@@ -13054,6 +13056,23 @@ def process_ai_call_job(job):
         return None
 
 
+def ai_calls_started_today():
+    """Calls placed so far today (IST day). Used for the daily quota."""
+    start_utc, _, _ = get_ist_day_range_utc()
+    return ai_call_queue_collection.count_documents({
+        "startedAt": {"$gte": start_utc},
+        "status": {"$in": ["calling", "waiting_result", "done", "failed"]}
+    })
+
+
+def get_ai_daily_limit():
+    cfg = settings_collection.find_one({"_id": "ai_calling"}) or {}
+    try:
+        return max(1, int(cfg.get("dailyLimit") or AI_CALL_DAILY_LIMIT_DEFAULT))
+    except (TypeError, ValueError):
+        return AI_CALL_DAILY_LIMIT_DEFAULT
+
+
 def ai_call_worker_loop():
     print("[ai-call] worker loop started")
     while True:
@@ -13062,6 +13081,7 @@ def ai_call_worker_loop():
             if not cfg.get("enabled", AI_CALLING_DEFAULT_ENABLED):
                 time.sleep(20)
                 continue
+            # 9 AM - 6 PM IST only. Evening / night / early morning = silence.
             if not is_within_ai_call_hours():
                 time.sleep(300)
                 continue
@@ -13076,24 +13096,28 @@ def ai_call_worker_loop():
                 {"$set": {"status": "failed", "error": "Interrupted (restart / timeout)"}}
             )
 
+            # daily quota reached -> rest of the queue waits for tomorrow's 9 AM window
+            if ai_calls_started_today() >= get_ai_daily_limit():
+                time.sleep(300)
+                continue
+
             job = ai_call_queue_collection.find_one_and_update(
                 {"status": "queued",
                  "$or": [{"runAfter": {"$exists": False}}, {"runAfter": {"$lte": now}}]},
                 {"$set": {"status": "calling", "startedAt": now, "updatedAt": now}},
-                sort=[("createdAt", 1)], return_document=ReturnDocument.AFTER
+                sort=[("priority", -1), ("createdAt", 1)], return_document=ReturnDocument.AFTER
             )
             if not job:
                 time.sleep(15)
                 continue
 
-            outcome = process_ai_call_job(job)
-            time.sleep(300 if outcome == "defer" else AI_CALL_GAP_SECONDS)
+            outcome = process_ai_call_job(job)          # places call, WAITS for result, saves it
+            time.sleep(300 if outcome == "defer" else AI_CALL_GAP_SECONDS)   # 3 sec, then next lead
 
         except Exception:
             import traceback
             traceback.print_exc()
             time.sleep(30)
-
 
 _ai_call_thread_started = False
 
@@ -13217,7 +13241,336 @@ def ai_calls_cancel(job_id):
         return jsonify({"success": False, "message": "Only queued calls can be cancelled"}), 404
     return jsonify({"success": True}), 200
 
+
 # =====================================================================
+# AI CALL AGENT PAGE: campaign / overview / results / settings
+# =====================================================================
+ai_call_campaigns_collection = db["aiCallCampaigns"]
+try:
+    for _c in LEAD_COLLECTIONS_ALL:
+        db[_c].create_index("AICallLastAt")
+except Exception as _ai_idx_err:
+    print(f"[startup] AICallLastAt index warning: {_ai_idx_err}")
+
+
+def _ai_period_range_utc(period):
+    """(start, end) in naive UTC for an IST-based period. (None, None) = all time."""
+    off = timedelta(hours=5, minutes=30)
+    day = timedelta(days=1)
+    today0 = get_ist_now().replace(hour=0, minute=0, second=0, microsecond=0)
+    if period == "today":
+        s, e = today0, today0 + day
+    elif period == "yesterday":
+        s, e = today0 - day, today0
+    elif period == "week":
+        s, e = today0 - timedelta(days=today0.weekday()), today0 + day
+    elif period == "month":
+        s, e = today0.replace(day=1), today0 + day
+    else:
+        return None, None
+    return s - off, e - off
+
+
+def _ai_queue_leads_in_range(from_s, to_s, campaign_id, priority=0):
+    """Queues every eligible, never-AI-called buyer lead created between two
+    'Created At' strings. Newest first. Returns (queued_count, skipped_dict)."""
+    query = {
+        "Created At": {"$gte": from_s, "$lte": to_s},
+        "LeadType": {"$in": list(AI_CALL_ALLOWED_LEAD_TYPES)},
+        "followup_optout": {"$ne": True},
+    }
+    proj = {"Lead Name": 1, "Name": 1, "Phone Number": 1, "LeadType": 1,
+            "AICallCount": 1, "followup_optout": 1, "Created At": 1}
+    docs = list(db["Leads"].find(query, proj).sort("Created At", -1))
+
+    active = {j.get("phone10") for j in ai_call_queue_collection.find(
+        {"status": {"$in": ["queued", "calling", "waiting_result"]}}, {"phone10": 1})}
+
+    skipped, seen, jobs = {}, set(), []
+    base = datetime.utcnow()
+    for d in docs:
+        ok, why = ai_call_lead_is_eligible(d)
+        if not ok:
+            skipped[why] = skipped.get(why, 0) + 1
+            continue
+        p10 = phone_last10(d.get("Phone Number"))
+        if p10 in active or p10 in seen:
+            skipped["already in queue / duplicate"] = skipped.get("already in queue / duplicate", 0) + 1
+            continue
+        seen.add(p10)
+        jobs.append({
+            "leadId": str(d["_id"]), "collection": "Leads",
+            "name": d.get("Lead Name") or d.get("Name") or "",
+            "phone10": p10, "status": "queued",
+            "autoQueued": True,                       # lead is re-checked right before it is called
+            "queuedBy": session.get("employee_name") or "Campaign",
+            "campaignId": campaign_id, "priority": priority,
+            "createdAt": base + timedelta(milliseconds=len(jobs)),   # keeps newest-first order
+            "updatedAt": base,
+        })
+
+    for i in range(0, len(jobs), 500):
+        ai_call_queue_collection.insert_many(jobs[i:i + 500])
+    return len(jobs), skipped
+
+
+@app.route("/api/ai-calls/campaign", methods=["POST"])
+def ai_calls_campaign():
+    """Admin: start an outbound AI call campaign.
+    mode='new'      -> auto-call every new buyer lead from now on + today's uncalled leads
+    mode='timeline' -> queue buyer leads from the last N months (months=2) or from/to dates"""
+    if session.get("role") != "admin":
+        return jsonify({"success": False, "message": "Admin only"}), 403
+    if not PRAVAAH_API_KEY:
+        return jsonify({"success": False, "message": "PRAVAAH_API_KEY is not set in .env"}), 503
+
+    data = request.json or {}
+    mode = data.get("mode")
+    if mode not in ("new", "timeline"):
+        return jsonify({"success": False, "message": "Invalid mode"}), 400
+
+    sets = {"enabled": True, "pausedReason": ""}
+    try:
+        if data.get("dailyLimit") not in (None, ""):
+            sets["dailyLimit"] = max(1, min(int(data["dailyLimit"]), 2000))
+    except (TypeError, ValueError):
+        return jsonify({"success": False, "message": "Invalid daily limit"}), 400
+
+    now = datetime.utcnow()
+    fmt = "%Y-%m-%d %H:%M:%S"
+    priority = 0
+
+    if mode == "new":
+        sets["autoNewLeads"] = True
+        priority = 1
+        start_utc, _, _ = get_ist_day_range_utc()
+        from_s, to_s = start_utc.strftime(fmt), now.strftime(fmt)
+        range_text = "New leads (auto-call as they arrive)"
+    else:
+        try:
+            if data.get("from") and data.get("to"):
+                f = datetime.strptime(str(data["from"]), "%Y-%m-%d")
+                t = datetime.strptime(str(data["to"]), "%Y-%m-%d")
+                if t < f:
+                    return jsonify({"success": False, "message": "'To' date must be after 'From' date"}), 400
+                from_s = f.strftime(fmt)
+                to_s = t.replace(hour=23, minute=59, second=59).strftime(fmt)
+                range_text = f"{data['from']} to {data['to']}"
+            else:
+                months = max(1, min(int(data.get("months") or 2), 24))
+                from_s = (now - timedelta(days=30 * months)).strftime(fmt)
+                to_s = now.strftime(fmt)
+                range_text = f"Last {months} month{'s' if months != 1 else ''}"
+        except ValueError:
+            return jsonify({"success": False, "message": "Invalid date"}), 400
+
+    settings_collection.update_one({"_id": "ai_calling"}, {"$set": sets}, upsert=True)
+
+    camp_id = ai_call_campaigns_collection.insert_one({
+        "mode": mode, "range": range_text, "createdAt": now,
+        "createdBy": session.get("employee_name") or "Admin", "total": 0
+    }).inserted_id
+
+    queued, skipped = _ai_queue_leads_in_range(from_s, to_s, str(camp_id), priority)
+    ai_call_campaigns_collection.update_one({"_id": camp_id}, {"$set": {"total": queued}})
+
+    limit = get_ai_daily_limit()
+    days = int(math.ceil(queued / float(limit))) if queued else 0
+    return jsonify({
+        "success": True, "campaignId": str(camp_id), "queued": queued,
+        "skipped": skipped, "dailyLimit": limit, "daysNeeded": days,
+        "inCallingHours": is_within_ai_call_hours()
+    }), 200
+
+
+@app.route("/api/ai-calls/settings", methods=["POST"])
+def ai_calls_settings():
+    if session.get("role") != "admin":
+        return jsonify({"success": False, "message": "Admin only"}), 403
+    data = request.json or {}
+    sets = {}
+    if "dailyLimit" in data:
+        try:
+            sets["dailyLimit"] = max(1, min(int(data["dailyLimit"]), 2000))
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "message": "Invalid daily limit"}), 400
+    if "autoNewLeads" in data:
+        sets["autoNewLeads"] = bool(data["autoNewLeads"])
+    if not sets:
+        return jsonify({"success": False, "message": "Nothing to save"}), 400
+    settings_collection.update_one({"_id": "ai_calling"}, {"$set": sets}, upsert=True)
+    return jsonify({"success": True}), 200
+
+
+@app.route("/api/ai-calls/cancel-queued", methods=["POST"])
+def ai_calls_cancel_queued():
+    """Admin: cancel every still-waiting call (optionally only one campaign)."""
+    if session.get("role") != "admin":
+        return jsonify({"success": False, "message": "Admin only"}), 403
+    q = {"status": "queued"}
+    cid = (request.json or {}).get("campaignId")
+    if cid:
+        q["campaignId"] = str(cid)
+    res = ai_call_queue_collection.update_many(
+        q, {"$set": {"status": "cancelled", "updatedAt": datetime.utcnow()}})
+    return jsonify({"success": True, "cancelled": res.modified_count}), 200
+
+
+@app.route("/api/ai-calls/overview", methods=["GET"])
+def ai_calls_overview():
+    if session.get("role") not in ("admin", "emp"):
+        return jsonify({"success": False, "message": "Staff only"}), 403
+    try:
+        cfg = settings_collection.find_one({"_id": "ai_calling"}) or {}
+        limit = get_ai_daily_limit()
+        used = ai_calls_started_today()
+        queued = ai_call_queue_collection.count_documents({"status": "queued"})
+
+        cur = ai_call_queue_collection.find_one(
+            {"status": {"$in": ["calling", "waiting_result"]}}, {"name": 1, "phone10": 1, "status": 1})
+
+        # today's results come from the leads themselves (also covers webhook-synced calls)
+        start_utc, _, _ = get_ist_day_range_utc()
+        today = {"total": 0, "answered": 0, "notAnswered": 0, "hot": 0, "warm": 0, "cold": 0}
+        for coll in LEAD_COLLECTIONS_ALL:
+            for r in db[coll].aggregate([
+                {"$match": {"AICallLastAt": {"$gte": start_utc}}},
+                {"$group": {"_id": {"r": "$AICallLastResult",
+                                    "i": {"$toLower": {"$ifNull": ["$AICallStatusAfter", ""]}}},
+                            "c": {"$sum": 1}}}
+            ]):
+                c = r["c"]
+                today["total"] += c
+                if (r["_id"].get("r") or "") == "answered":
+                    today["answered"] += c
+                else:
+                    today["notAnswered"] += c
+                intent = r["_id"].get("i")
+                if intent in ("hot", "warm", "cold"):
+                    today[intent] += c
+
+        camps = []
+        for c in ai_call_campaigns_collection.find().sort("createdAt", -1).limit(5):
+            cid = str(c["_id"])
+            left = ai_call_queue_collection.count_documents({"campaignId": cid, "status": "queued"})
+            done = ai_call_queue_collection.count_documents({"campaignId": cid, "status": "done"})
+            camps.append({
+                "id": cid, "mode": c.get("mode"), "range": c.get("range"),
+                "total": c.get("total", 0), "left": left, "done": done,
+                "createdAt": format_ist(c.get("createdAt")), "createdBy": c.get("createdBy", "")
+            })
+
+        return jsonify({
+            "success": True,
+            "enabled": bool(cfg.get("enabled", AI_CALLING_DEFAULT_ENABLED)),
+            "pausedReason": cfg.get("pausedReason", ""),
+            "inCallingHours": is_within_ai_call_hours(),
+            "windowText": f"{_fmt_hour_ampm(AI_CALL_START_HOUR)} – {_fmt_hour_ampm(AI_CALL_END_HOUR)} IST",
+            "dailyLimit": limit, "usedToday": used, "remainingToday": max(0, limit - used),
+            "queued": queued,
+            "daysLeft": int(math.ceil(queued / float(limit))) if queued else 0,
+            "autoNewLeads": bool(cfg.get("autoNewLeads", AI_CALL_AUTO_ON_NEW_LEAD)),
+            "current": ({"name": cur.get("name") or "Lead", "phone": cur.get("phone10"),
+                         "status": cur.get("status")} if cur else None),
+            "today": today, "campaigns": camps
+        }), 200
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({"success": False, "message": str(e)}), 500
+
+
+@app.route("/api/ai-calls/results", methods=["GET"])
+def ai_calls_results():
+    """Leads that the AI agent has called, with its response.
+    ?period=today|yesterday|week|month|all  &intent=all|hot|warm|cold|none
+    &result=all|answered|not_answered|...   &q=search   &page=1"""
+    if session.get("role") not in ("admin", "emp"):
+        return jsonify({"success": False, "message": "Staff only"}), 403
+    try:
+        period = request.args.get("period", "today")
+        intent = (request.args.get("intent") or "all").lower()
+        result = request.args.get("result") or "all"
+        q = (request.args.get("q") or "").strip()
+        try:
+            page = max(1, int(request.args.get("page", 1)))
+            limit = max(1, min(int(request.args.get("limit", 20)), 100))
+        except ValueError:
+            page, limit = 1, 20
+
+        start, end = _ai_period_range_utc(period)
+        base = [{"AICallLastAt": {"$gte": start, "$lt": end}} if start else {"AICallLastAt": {"$exists": True}}]
+        if q:
+            rx = {"$regex": re.escape(q), "$options": "i"}
+            base.append({"$or": [{"Lead Name": rx}, {"Name": rx}, {"Phone Number": rx}]})
+        if result != "all":
+            base.append({"AICallLastResult": result})
+        period_query = {"$and": base}
+
+        full = list(base)
+        if intent in ("hot", "warm", "cold"):
+            full.append({"AICallStatusAfter": {"$regex": f"^{intent}$", "$options": "i"}})
+        elif intent == "none":
+            full.append({"$or": [{"AICallStatusAfter": {"$exists": False}}, {"AICallStatusAfter": ""},
+                                 {"AICallStatusAfter": None}]})
+        full_query = {"$and": full}
+
+        counts = {"all": 0, "hot": 0, "warm": 0, "cold": 0, "none": 0}
+        total = 0
+        rows = []
+        proj = {"Lead Name": 1, "Name": 1, "Phone Number": 1, "LeadType": 1, "AssignTo": 1,
+                "Location Interested In": 1, "Budget Range": 1, "Property Type": 1,
+                "AICallLastAt": 1, "AICallLastResult": 1, "AICallLastOutcome": 1,
+                "AICallLastDurationSecs": 1, "AICallStatusAfter": 1, "AICallSummary": 1,
+                "AICallRecordingUrl": 1, "AICallCount": 1}
+
+        for coll in LEAD_COLLECTIONS_ALL:
+            for r in db[coll].aggregate([
+                {"$match": period_query},
+                {"$group": {"_id": {"$toLower": {"$ifNull": ["$AICallStatusAfter", ""]}}, "c": {"$sum": 1}}}
+            ]):
+                key = r["_id"] if r["_id"] in ("hot", "warm", "cold") else "none"
+                counts[key] += r["c"]
+                counts["all"] += r["c"]
+            total += db[coll].count_documents(full_query)
+            for d in db[coll].find(full_query, proj).sort("AICallLastAt", -1).limit(page * limit):
+                rows.append((coll, d))
+
+        rows.sort(key=lambda x: x[1].get("AICallLastAt") if isinstance(x[1].get("AICallLastAt"), datetime) else datetime.min,
+                  reverse=True)
+        rows = rows[(page - 1) * limit: page * limit]
+
+        data = []
+        for coll, d in rows:
+            at = d.get("AICallLastAt")
+            summary = d.get("AICallSummary") or ""
+            data.append({
+                "id": str(d["_id"]), "collection": coll,
+                "name": d.get("Lead Name") or d.get("Name") or "Unknown",
+                "phone": normalize_phone_91(d.get("Phone Number")),
+                "leadType": _normalize_lead_type_field(d.get("LeadType")),
+                "assignedTo": d.get("AssignTo") or "",
+                "location": d.get("Location Interested In") or "",
+                "budget": d.get("Budget Range") or "",
+                "propertyType": d.get("Property Type") or "",
+                "callAt": format_ist(at) if isinstance(at, datetime) else "-",
+                "result": d.get("AICallLastResult") or "",
+                "outcome": d.get("AICallLastOutcome") or "",
+                "intent": (d.get("AICallStatusAfter") or "").strip().lower(),
+                "durationSecs": d.get("AICallLastDurationSecs"),
+                "summary": summary[:260] + ("…" if len(summary) > 260 else ""),
+                "hasRecording": bool(d.get("AICallRecordingUrl")),
+                "callCount": d.get("AICallCount", 0),
+            })
+
+        return jsonify({"success": True, "total": total, "page": page, "limit": limit,
+                        "intentCounts": counts, "data": data}), 200
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({"success": False, "message": str(e)}), 500
+
+# =================================================================
 # LEAD AI-CALL DETAILS (recording / summary / transcript)
 # + PRAVAAH AI -> CRM WEBHOOK (hourly lead/call sync)
 # =====================================================================
