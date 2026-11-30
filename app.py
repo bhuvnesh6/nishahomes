@@ -89,7 +89,15 @@ else:
 
 
 app = Flask(__name__)
-app.permanent_session_lifetime = timedelta(days=60)
+
+from pymongo.errors import PyMongoError
+
+@app.errorhandler(PyMongoError)
+def handle_mongo_error(e):
+    app.logger.error("Mongo error: %s", e)
+    return jsonify({"success": False, "error": "Database is slow, please retry"}), 503
+
+app.permanent_session_lifetime = timedelta(days=10)
 app.secret_key = os.getenv("FLASK_SECRET_KEY", "supersecretkey")
 
 CORS(app)
@@ -115,12 +123,12 @@ DB_NAME = os.getenv("DB_NAME")
 # Mongo from hanging every request indefinitely.
 client = MongoClient(
     MONGO_URI,
-    maxPoolSize=100,
-    minPoolSize=5,
-    serverSelectionTimeoutMS=5000,
-    connectTimeoutMS=5000,
-    socketTimeoutMS=20000,
-    retryWrites=True
+    serverSelectionTimeoutMS=30000,
+    connectTimeoutMS=20000,
+    socketTimeoutMS=120000,
+    maxPoolSize=50,
+    retryReads=True,
+    compressors="zlib",
 )
 db = client[DB_NAME]
 dai_collection = db["DAI"]
