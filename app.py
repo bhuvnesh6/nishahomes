@@ -3067,7 +3067,7 @@ def dashboard_followups():
 
         _fu_proj = {"Date": 1, "DateObj": 1, "Phone Number": 1, "LeadType": 1, "Lead Name": 1,
                     "Name": 1, "AssignTo": 1, "Location Interested In": 1, "Property Location": 1,
-                    "Property Type": 1, "Budget Range": 1, "Expected Price": 1}
+                    "Property Type": 1, "Budget Range": 1, "Expected Price": 1, "WarmedByAI": 1}
         _fu_query = {"$or": [{"DateObj": {"$gte": JULY_2026_START}}, {"DateObj": {"$exists": False}}]}
         for lead_type, coll_name in collections.items():
             for lead in db[coll_name].find(_fu_query, _fu_proj):
@@ -3118,6 +3118,7 @@ def dashboard_followups():
             entry = {
                 "id": str(lead["_id"]),
                 "collection": collections[lead_type],
+                "warmedByAI": bool(lead.get("WarmedByAI")),
                 "leadType": actual_type,
                 "name": _clean(lead.get("Lead Name") or lead.get("Name"), "Unknown"),
                 "phone": phone,
@@ -3356,6 +3357,7 @@ def dashboard_overview():
                         "callAttempts": ed.get("Call_attempt") if isinstance(ed.get("Call_attempt"), int) else 0,
                         "leadId": ed.get("LeadId", ""),
                         "type": lead_type,
+                        "warmedByAI": bool(ed.get("WarmedByAI")),
                     })
 
                 fdate = parse_followup_date(ed.get("Next Call Date"))
@@ -3522,6 +3524,7 @@ def dashboard_leads_by_type():
             out.append({
                 "id": str(lead["_id"]),
                 "collection": coll_name,
+                "warmedByAI": bool(lead.get("WarmedByAI")),
                 "leadType": lead_type,
                 "name": _clean(lead.get("Lead Name") or lead.get("Name"), "Unknown"),
                 "phone": phone or _clean(phone_raw, ""),
@@ -3629,6 +3632,7 @@ def dashboard_lost_leads():
             out.append({
                 "id": str(lead["_id"]),
                 "collection": coll_name,
+                "warmedByAI": bool(lead.get("WarmedByAI")),
                 "leadType": lead_type,
                 "name": _clean(lead.get("Lead Name") or lead.get("Name"), "Unknown"),
                 "phone": phone or _clean(phone_raw, ""),
@@ -10430,10 +10434,10 @@ def send_wirebase_message(to_phone, message, instance_name=None):
         return None
 
 
-def notify_employee_lead_assigned(employee_number, lead_name, lead_phone, assigned_by="Round Robin (Auto)"):
+def notify_employee_lead_assigned(employee_number, lead_name, lead_phone, assigned_by="Round Robin (Auto)", warm_ai=False):
     """Best-effort WhatsApp ping (Wirebase) to the ONE employee the lead
     landed on. Runs in a background thread so a slow Wirebase call never
-    delays the lead being saved."""
+    delays the lead being saved. warm_ai=True -> 'Warm Lead' message."""
     try:
         emp_phone = normalize_phone_91(employee_number)
         if not emp_phone:
@@ -10441,10 +10445,19 @@ def notify_employee_lead_assigned(employee_number, lead_name, lead_phone, assign
 
         lead_phone_clean = normalize_phone_91(lead_phone) if lead_phone else ""
 
-        lines = ["🔔 New Lead Assigned!", "", f"Name: {lead_name or 'Unknown'}"]
-        if lead_phone_clean:
-            lines.append(f"Phone: +{lead_phone_clean}")
-        lines += ["", f"Assigned to you by {assigned_by}. Please follow up promptly.", "", "— NishaHomes CRM"]
+        if warm_ai:
+            lines = ["🔥 WARM LEAD — Warmed by AI Caller!", "", f"Name: {lead_name or 'Unknown'}"]
+            if lead_phone_clean:
+                lines.append(f"Phone: +{lead_phone_clean}")
+            lines += ["",
+                      "Our AI Caller spoke to this lead and marked it WARM (interested).",
+                      "It has been assigned to you via Round Robin. Please follow up promptly.",
+                      "", "— NishaHomes CRM"]
+        else:
+            lines = ["🔔 New Lead Assigned!", "", f"Name: {lead_name or 'Unknown'}"]
+            if lead_phone_clean:
+                lines.append(f"Phone: +{lead_phone_clean}")
+            lines += ["", f"Assigned to you by {assigned_by}. Please follow up promptly.", "", "— NishaHomes CRM"]
         message = "\n".join(lines)
 
         threading.Thread(
@@ -10610,6 +10623,79 @@ def auto_assign_round_robin(collection_name, lead_id, phone_number, lead_name):
         traceback.print_exc()
 
 
+# =====================================================================
+# WARM LEAD (AI CALLER) -> ROUND ROBIN
+# When the AI agent's call ends with lead status "warm", the lead goes to
+# the next selected employee in Round Robin and that employee gets the
+# "Warm Lead - Warmed by AI Caller" WhatsApp. Happens ONCE per lead.
+# =====================================================================
+AI_WARM_REASSIGN_IF_ASSIGNED = True     # True = warm lead moves to the next RR employee even if already assigned
+                                        # False = only unassigned warm leads are assigned
+AI_WARM_ASSIGNED_BY = "AI Caller (Warm Lead)"
+
+
+def assign_warm_lead_round_robin(collection_name, lead_id):
+    try:
+        lead = db[collection_name].find_one(
+            {"_id": lead_id},
+            {"AIWarmAssignedAt": 1, "AssignToNumber": 1, "Phone Number": 1,
+             "Lead Name": 1, "Name": 1, "Location Interested In": 1,
+             "Property Location": 1, "Operating City": 1}
+        )
+        if not lead:
+            return
+        if lead.get("AIWarmAssignedAt"):
+            return                                   # already routed once - never reshuffle
+
+        already_assigned = lead.get("AssignToNumber") not in (None, "")
+        if already_assigned and not AI_WARM_REASSIGN_IF_ASSIGNED:
+            return
+
+        employee_number = None
+        if lead_is_dholera(lead):                    # keep the existing Dholera rule
+            employee_number = get_dholera_owner()
+        if not employee_number:
+            employee_number = get_next_round_robin_employee()
+        if not employee_number:
+            print("[warm-ai] round robin is off / empty - warm lead not assigned")
+            return
+
+        employee = db["teamAssign"].find_one({"Employee number": employee_number})
+        if not employee:
+            return
+
+        now = datetime.utcnow()
+        history_entry = {
+            "by": AI_WARM_ASSIGNED_BY, "byNumber": None,
+            "to": employee.get("Employee name"), "toNumber": employee_number, "at": now
+        }
+        # atomic claim: only ONE worker/thread can route this lead
+        res = db[collection_name].update_one(
+            {"_id": lead_id, "AIWarmAssignedAt": {"$exists": False}},
+            {"$set": {
+                "AssignTo": employee.get("Employee name"),
+                "AssignToNumber": employee_number,
+                "AssignedBy": AI_WARM_ASSIGNED_BY,
+                "AssignedByNumber": None,
+                "AssignedAt": now,
+                "AIWarmAssignedAt": now
+            },
+             "$push": {"AssignmentHistory": history_entry}}
+        )
+        if res.modified_count == 0:
+            return
+
+        notify_employee_lead_assigned(
+            employee_number,
+            lead.get("Lead Name") or lead.get("Name") or "Unknown",
+            lead.get("Phone Number"),
+            assigned_by=AI_WARM_ASSIGNED_BY,
+            warm_ai=True
+        )
+        print(f"[warm-ai] lead {lead_id} -> {employee.get('Employee name')} ({employee_number})")
+    except Exception:
+        import traceback
+        traceback.print_exc()
 
 # =====================================================================
 # WIREBASE DEVELOPER API (wirebaseapi)
@@ -11260,6 +11346,7 @@ def dashboard_rr_assignments():
                 at = d.get("AssignedAt")
                 out.append({
                     "id": str(d["_id"]), "collection": coll_name, "leadType": lt,
+                    "warmedByAI": bool(d.get("WarmedByAI")),
                     "name": d.get("Lead Name") or d.get("Name") or "Unknown",
                     "phone": p or str(d.get("Phone Number") or ""),
                     "status": ed.get("Call Status") or "Not called yet",
@@ -12853,6 +12940,13 @@ def apply_ai_call_to_lead(coll_name, lead_id, call, reqs):
         "summary": call.get("ai_summary") or "",
         "recordingUrl": call.get("recording_url") or "",
     }
+    # ---- WARM tag: "Warmed by AI Caller" ----
+    status_after = str(call.get("lead_status_after") or "").strip().lower()
+    if status_after:
+        set_fields["WarmedByAI"] = (status_after == "warm")
+        if status_after == "warm":
+            set_fields["WarmedByAIAt"] = now
+
     db[coll_name].update_one(
         {"_id": lead_id},
         {"$set": set_fields,
@@ -12860,6 +12954,13 @@ def apply_ai_call_to_lead(coll_name, lead_id, call, reqs):
          "$push": {"AICallHistory": {"$each": [history_entry], "$slice": -20}}}
     )
     schedule_ai_score(coll_name, lead_id)   # NEW: re-score with the new transcript/summary
+
+    # ---- WARM lead -> next Round Robin employee + WhatsApp ----
+    if status_after == "warm":
+        try:
+            assign_warm_lead_round_robin(coll_name, lead_id)
+        except Exception as warm_err:
+            print(f"[warm-ai] assignment failed (non-fatal): {warm_err}")
 
 
 _AI_CALL_STATUS_MAP = {
@@ -12885,6 +12986,7 @@ def sync_ai_call_to_end_data(phone91, lead_id, call, reqs):
         "Property Type": reqs["property_type"] or None,
         "Configuration": reqs["bhk"] or None,
         "LeadId": str(lead_id),
+        "WarmedByAI": ((call.get("lead_status_after") or "").strip().lower() == "warm") if call.get("lead_status_after") else None,
         "lastCallBy": "AI Agent",
         "lastCallAt": now,
         "lastCallAtFormatted": format_ist(now),
@@ -13522,7 +13624,7 @@ def ai_calls_results():
                 "Location Interested In": 1, "Budget Range": 1, "Property Type": 1,
                 "AICallLastAt": 1, "AICallLastResult": 1, "AICallLastOutcome": 1,
                 "AICallLastDurationSecs": 1, "AICallStatusAfter": 1, "AICallSummary": 1,
-                "AICallRecordingUrl": 1, "AICallCount": 1}
+                "AICallRecordingUrl": 1, "AICallCount": 1, "WarmedByAI": 1}
 
         for coll in LEAD_COLLECTIONS_ALL:
             for r in db[coll].aggregate([
@@ -13561,6 +13663,7 @@ def ai_calls_results():
                 "summary": summary[:260] + ("…" if len(summary) > 260 else ""),
                 "hasRecording": bool(d.get("AICallRecordingUrl")),
                 "callCount": d.get("AICallCount", 0),
+                "warmedByAI": bool(d.get("WarmedByAI")),
             })
 
         return jsonify({"success": True, "total": total, "page": page, "limit": limit,

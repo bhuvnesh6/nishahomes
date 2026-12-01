@@ -924,6 +924,7 @@ button{font-family:inherit;cursor:pointer;border:none;background:none}
 .score-hot{background:rgba(16,185,129,.14);color:#059669}
 .score-warm{background:rgba(245,158,11,.14);color:#d97706}
 .score-cold{background:rgba(239,68,68,.12);color:#dc2626}
+.warm-ai-tag{display:inline-flex;align-items:center;gap:4px;padding:3px 9px;border-radius:var(--radius-pill);font-size:0.7rem;font-weight:800;white-space:nowrap;background:linear-gradient(135deg,#F59E0B,#EF8354);color:#fff;box-shadow:0 2px 8px rgba(245,158,11,.35);margin-right:4px}
 .score-na{background:rgba(107,114,128,.12);color:#6b7280}
 
 /* Empty / Pagination */
@@ -2768,13 +2769,18 @@ function sortByScoreDesc(arr){
 }
 
 /* ═══════════════ AI SCORE BADGE ═══════════════ */
+function warmAiTag(flag){
+  return flag ? `<span class="warm-ai-tag" title="Qualified as WARM by the AI Caller">🔥 Warmed by AI Caller</span>` : '';
+}
+
 function scoreBadge(l, collection){
   const s = Number(l && l.AIScore);
   const tip = escHtml((l && l.AIScoreReason) || 'Click to calculate AI score');
   const click = `onclick="refreshLeadScore(event,'${escHtml(l._id)}','${escHtml(collection||'Leads')}')"`;
-  if(!s) return `<span class="score-badge score-na" title="${tip}" ${click}>🎯 AI —</span>`;
+  const warm = warmAiTag(l && l.WarmedByAI);
+  if(!s) return warm + `<span class="score-badge score-na" title="${tip}" ${click}>🎯 AI —</span>`;
   const cls = s>=75 ? 'score-hot' : (s>=45 ? 'score-warm' : 'score-cold');
-  return `<span class="score-badge ${cls}" title="${tip}" ${click}>🎯 AI ${s}/100</span>`;
+  return warm + `<span class="score-badge ${cls}" title="${tip}" ${click}>🎯 AI ${s}/100</span>`;
 }
 
 async function refreshLeadScore(ev, id, collection){
@@ -4042,7 +4048,7 @@ function renderFollowupList(){
     <div style="background:rgba(255,255,255,0.05);border-radius:12px;padding:14px;border:1px solid rgba(255,255,255,0.08)">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;font-size:0.9rem">
         <span style="color:#fff;font-weight:700">${escHtml(l.name)}</span>
-        <span class="badge ${typeBadgeClass(l.leadType)}">${escHtml(getTypeLabel(l.leadType))}</span>
+        <span style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;align-items:center">${warmAiTag(l.warmedByAI)}<span style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;align-items:center">${warmAiTag(l.warmedByAI)}<span class="badge ${typeBadgeClass(l.leadType)}">${escHtml(getTypeLabel(l.leadType))}</span></span></span>
       </div>
       <div style="color:rgba(255,255,255,0.6);font-size:0.78rem;margin-top:6px;line-height:1.6">
         📞 +${escHtml(l.phone)}<br>
@@ -4793,7 +4799,7 @@ function renderDashLeadsList(){
     <div style="background:rgba(255,255,255,0.05);border-radius:12px;padding:14px;border:1px solid rgba(255,255,255,0.08)">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;font-size:0.9rem">
         <span style="color:#fff;font-weight:700">${escHtml(l.name)}</span>
-        <span class="badge ${typeBadgeClass(l.leadType)}">${escHtml(getTypeLabel(l.leadType))}</span>
+        <span style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;align-items:center">${warmAiTag(l.warmedByAI)}<span class="badge ${typeBadgeClass(l.leadType)}">${escHtml(getTypeLabel(l.leadType))}</span></span>
       </div>
       <div style="color:rgba(255,255,255,0.6);font-size:0.78rem;margin-top:6px;line-height:1.6">
         📞 ${escHtml(rawPhone)}<br>
@@ -4872,7 +4878,7 @@ function renderLostLeadsList(){
     <div style="background:rgba(255,255,255,0.05);border-radius:12px;padding:14px;border:1px solid rgba(255,255,255,0.08)">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;font-size:0.9rem">
         <span style="color:#fff;font-weight:700">${escHtml(l.name)}</span>
-        <span class="badge" style="background:rgba(239,68,68,.12);color:#ef4444">${escHtml(reasonLabel)}</span>
+        <span style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;align-items:center">${warmAiTag(l.warmedByAI)}<span class="badge" style="background:rgba(239,68,68,.12);color:#ef4444">${escHtml(reasonLabel)}</span></span>
       </div>
       <div style="color:rgba(255,255,255,0.6);font-size:0.78rem;margin-top:6px;line-height:1.6">
         📞 ${escHtml(rawPhone)}<br>
@@ -4969,7 +4975,7 @@ function renderRrLeads(){
     <div style="background:rgba(255,255,255,0.05);border-radius:12px;padding:14px;border:1px solid rgba(255,255,255,0.08)">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px">
         <span style="color:#fff;font-weight:700;font-size:0.9rem">${escHtml(l.name)}</span>
-        <span class="badge ${typeBadgeClass(l.leadType)}">${escHtml(getTypeLabel(l.leadType))}</span>
+        <span style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;align-items:center">${warmAiTag(l.warmedByAI)}<span class="badge ${typeBadgeClass(l.leadType)}">${escHtml(getTypeLabel(l.leadType))}</span></span>
       </div>
       <div style="color:rgba(255,255,255,0.65);font-size:0.8rem;margin-top:6px;line-height:1.6">
         📞 <a href="tel:${telNumber(l.phone)}" style="color:var(--accent-light)">+${escHtml(telNumber(l.phone))}</a>
@@ -6309,6 +6315,7 @@ function aiRenderGrid(items){
           <div class="lc-date">${escHtml(l.callAt)}${l.callCount>1?' · '+l.callCount+' AI calls':''}</div>
           <div class="lc-badges">
             <span class="ai-intent ${intent}">${intent==='none'?'No intent':escHtml(intent)}</span>
+            ${warmAiTag(l.warmedByAI)}
             <span class="badge" style="background:${resBg}">${escHtml(resLabel)}</span>
             ${aiFmtDur(l.durationSecs)?`<span class="badge" style="background:rgba(255,255,255,0);border:1px solid var(--border);color:var(--text-soft)">⏱ ${aiFmtDur(l.durationSecs)}</span>`:''}
           </div>
