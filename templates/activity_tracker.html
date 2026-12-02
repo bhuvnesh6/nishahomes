@@ -44,6 +44,24 @@ input[type=text],input[type=number],textarea{flex:1;min-width:140px;padding:10px
 .toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:var(--panel2);border:1px solid var(--accent);color:var(--txt);padding:10px 18px;border-radius:10px;font-size:13px;opacity:0;transition:.25s;pointer-events:none;z-index:80}
 .toast.show{opacity:1}
 label.fld{display:block;font-size:12px;color:var(--muted);margin:8px 0 4px;font-weight:600}
+
+.wa-kpis{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin-bottom:14px}
+@media(min-width:700px){.wa-kpis{grid-template-columns:repeat(4,1fr)}}
+.wa-kpi{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:12px}
+.wa-kpi .n{font-size:24px;font-weight:800}
+.wa-kpi .l{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.4px}
+.wa-chk{font-size:13px;color:var(--muted);display:flex;align-items:center;gap:6px;cursor:pointer}
+.wa-mem{background:var(--panel2);border:1px solid var(--line);border-radius:10px;margin-bottom:8px;overflow:hidden}
+.wa-head{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 14px;cursor:pointer}
+.wa-name{flex:1;min-width:150px;font-weight:700;font-size:14px}
+.wa-dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:var(--red)}
+.wa-dot.ok{background:var(--green)}
+.wa-nums{display:flex;gap:18px;text-align:center}
+.wa-nums b{display:block;font-size:18px}
+.wa-nums span{font-size:10px;color:var(--muted);text-transform:uppercase}
+.wa-detail{display:none;border-top:1px solid var(--line);padding:8px 14px;background:var(--panel)}
+.wa-cust{display:flex;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid var(--line);font-size:13px}
+.wa-cust:last-child{border-bottom:0}
 </style>
 </head>
 <body>
@@ -69,7 +87,26 @@ label.fld{display:block;font-size:12px;color:var(--muted);margin:8px 0 4px;font-
     </select>
   </div>
 
-  <div class="stat-grid" id="statGrid"></div>
+    <div class="stat-grid" id="statGrid"></div>
+
+  <div class="card" id="waReportCard">
+    <h2>💬 WhatsApp Messaging Report</h2>
+    <div class="sub" style="margin-bottom:12px">Team members whose WhatsApp is connected through the Wirebase API · 1-to-1 chats only · tap a member to see the customers</div>
+    <div class="filters" style="margin-bottom:12px;align-items:center">
+      <select id="waPeriod" onchange="loadWaReport()">
+        <option value="today">Today</option>
+        <option value="last_24h">Last 24 hours</option>
+        <option value="yesterday">Yesterday</option>
+        <option value="last_48h">Last 2 days (48 hrs)</option>
+        <option value="last_7d">Last 7 days</option>
+        <option value="this_month">This month</option>
+      </select>
+      <label class="wa-chk"><input type="checkbox" id="waConnectedOnly" checked onchange="loadWaReport()"> Connected only</label>
+      <span class="mini" id="waRange"></span>
+    </div>
+    <div class="wa-kpis" id="waKpis"></div>
+    <div id="waMembers"><div class="empty">Loading…</div></div>
+  </div>
 
   <div class="card">
     <h2>📥 Manual Entry — Square Yards</h2>
@@ -255,9 +292,78 @@ async function submitClaim(){
   else toast(j.message||'Failed');
 }
 
+/* ───────── WhatsApp messaging report ───────── */
+let waOpenNum = null;
+const waFmt = n => Number(n||0).toLocaleString();
+
+async function loadWaReport(){
+  const period = $('#waPeriod').value;
+  const only = $('#waConnectedOnly').checked ? '1' : '0';
+  const box = $('#waMembers');
+  try{
+    const r = await fetch(`/api/activity/whatsapp-report?period=${encodeURIComponent(period)}&connected_only=${only}`);
+    const j = await r.json();
+    if(!j.success){ box.innerHTML = `<div class="empty">${esc(j.message||'Failed to load')}</div>`; return; }
+
+    $('#waRange').textContent = j.rangeText || '';
+    const t = j.totals;
+    $('#waKpis').innerHTML = [['Received',t.incoming],['Sent',t.outgoing],['Customers talked to',t.contacts],['Members',t.members]]
+      .map(([l,n])=>`<div class="wa-kpi"><div class="n">${waFmt(n)}</div><div class="l">${l}</div></div>`).join('');
+
+    if(!j.data.length){ box.innerHTML = '<div class="empty">No team member has WhatsApp connected yet.</div>'; return; }
+
+    box.innerHTML = j.data.map(m=>`
+      <div class="wa-mem">
+        <div class="wa-head" onclick="toggleWaDetail(${m.number})">
+          <div class="wa-name"><span class="wa-dot ${m.state==='connected'?'ok':''}"></span>${esc(m.name)}
+            <div class="mini">${m.phone?'+'+esc(m.phone):'—'} · ${m.state==='connected'?'connected':'disconnected'}${m.lastAt?' · last msg '+esc(m.lastAt):''}</div></div>
+          <div class="wa-nums">
+            <div><b>${waFmt(m.incoming)}</b><span>Received</span></div>
+            <div><b>${waFmt(m.outgoing)}</b><span>Sent</span></div>
+            <div><b>${waFmt(m.contacts)}</b><span>Customers</span></div>
+            <div><b>${waFmt(m.replied)}</b><span>Replied</span></div>
+          </div>
+        </div>
+        <div class="wa-detail" id="waDetail${m.number}"></div>
+      </div>`).join('');
+
+    if(waOpenNum !== null) loadWaDetail(waOpenNum);
+  }catch(e){ console.error(e); box.innerHTML = '<div class="empty">Failed to load</div>'; }
+}
+
+function toggleWaDetail(n){
+  if(waOpenNum === n){ waOpenNum = null; const el=$('#waDetail'+n); if(el) el.style.display='none'; return; }
+  if(waOpenNum !== null){ const old=$('#waDetail'+waOpenNum); if(old) old.style.display='none'; }
+  waOpenNum = n;
+  loadWaDetail(n);
+}
+
+async function loadWaDetail(n){
+  const el = $('#waDetail'+n);
+  if(!el){ waOpenNum = null; return; }
+  el.style.display = 'block';
+  if(!el.innerHTML) el.innerHTML = '<div class="empty">Loading…</div>';
+  try{
+    const r = await fetch(`/api/activity/whatsapp-report/${n}?period=${encodeURIComponent($('#waPeriod').value)}`);
+    const j = await r.json();
+    if(!j.success){ el.innerHTML = `<div class="empty">${esc(j.message||'Failed')}</div>`; return; }
+    el.innerHTML = j.customers.length
+      ? `<div class="mini" style="margin-bottom:6px">Talking to <b>${j.count}</b> customer${j.count!==1?'s':''}</div>` +
+        j.customers.map(c=>`
+        <div class="wa-cust">
+          <div><b>${esc(c.name)}</b>${c.isLead?' <span class="mini">· lead</span>':''}<div class="mini">+${esc(c.number)} · last ${esc(c.lastAt)}</div></div>
+          <div class="mini" style="text-align:right">↓ <b style="color:var(--txt)">${c.incoming}</b> received<br>↑ <b style="color:var(--txt)">${c.outgoing}</b> sent</div>
+        </div>`).join('')
+      : '<div class="empty">No messages in this period.</div>';
+  }catch(e){ el.innerHTML = '<div class="empty">Failed to load</div>'; }
+}
+
+setInterval(loadWaReport, 60000);
+
 renderTypeTabs();
 loadCallers();
 reload();
+loadWaReport();
 </script>
 <script>
 (function () {

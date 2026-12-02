@@ -102,6 +102,12 @@ app.secret_key = os.getenv("FLASK_SECRET_KEY", "supersecretkey")
 
 CORS(app)
 
+try:
+    from flask_compress import Compress
+    Compress(app)          # gzip JSON + HTML, typically 5-10x smaller
+except ImportError:
+    print("[startup] flask-compress not installed - responses are not gzipped")
+
 
 # Upload folder
 UPLOAD_FOLDER = os.path.join(DATA_DIR, "uploads") if DATA_DIR else "uploads"
@@ -181,6 +187,7 @@ def ensure_indexes():
         db["endData"].create_index("Number")  # NOT unique — legacy data may have dupes; keep it that way
         db["endData"].create_index("Call Status")
         db["endData"].create_index("Interest Level")
+        db["endData"].create_index("LeadId")     # used by the chunked lead loader
 
         db["callLogs"].create_index("DateOnly")
         db["callLogs"].create_index("CreatedAt")
@@ -445,7 +452,7 @@ LEAD_LIST_EXCLUDE = {
     "AssignmentHistory": 0, "TeamChatSummary": 0, "AICallRequirementsRaw": 0,
 }
 
-def get_filtered_leads(collection_name):
+def get_filtered_leads(collection_name, ttl=15):
     """PERF: heavy fields excluded + 15s cache."""
     def _compute():
         now = datetime.utcnow()
@@ -465,7 +472,7 @@ def get_filtered_leads(collection_name):
 
         return [serialize_doc(d) for d in (fast_docs + kept_legacy)]
 
-    return cached(f"filtered_leads:{collection_name}", 15, _compute)
+    return cached(f"filtered_leads:{collection_name}", ttl, _compute)
 
 
 def backfill_date_obj(collection_name):
@@ -1878,6 +1885,87 @@ def upload():
 def leads():
     return jsonify(get_filtered_leads("Leads"))
 
+    
+
+
+# =====================================================================
+# PERF: CHUNKED LEAD LOADING
+# Frontend asks for 300 leads at a time (newest first). Each chunk already
+# carries the endData (call status etc.) for ITS leads, fetched with ONE
+# batched query - so the frontend no longer downloads the whole endData
+# collection at startup.
+# =====================================================================
+LEAD_CHUNK_COLLECTIONS = {"buying": "Leads", "rental": "RentalLeads",
+                          "selling": "sellingLeads", "agent": "agentLeads"}
+
+END_DATA_LIST_PROJECTION = {
+    "_id": 0, "Number": 1, "LeadId": 1, "Call Status": 1, "Next Follow-up Timeline": 1,
+    "Next Call Date": 1, "Caller Remarks": 1, "lastCallBy": 1, "lastCallAtFormatted": 1,
+    "Call_attempt": 1, "Interest Level": 1, "Property Type": 1, "Location Interested In": 1,
+}
+
+
+def _attach_end_data(leads):
+    """Adds lead["_endData"] to every lead that has call data. ONE batched query."""
+    meta, phones, ids = [], set(), set()
+    for l in leads:
+        p = normalize_number(l.get("Phone Number", ""))
+        if p and not p.startswith("91"):
+            p = "91" + p
+        lid = str(l.get("_id"))
+        meta.append((l, p, lid))
+        if p:
+            phones.add(p)
+        ids.add(lid)
+    if not meta:
+        return leads
+
+    by_phone, by_id = {}, {}
+    try:
+        q = {"$or": [{"Number": {"$in": list(phones)}}, {"LeadId": {"$in": list(ids)}}]}
+        for ed in db["endData"].find(q, END_DATA_LIST_PROJECTION):
+            if ed.get("Number") is not None:
+                by_phone[str(ed["Number"])] = ed
+            if ed.get("LeadId"):
+                by_id[str(ed["LeadId"])] = ed
+    except Exception as e:
+        print(f"[leads-chunk] endData attach failed: {e}")
+        return leads
+
+    for l, p, lid in meta:
+        ed = by_id.get(lid) or by_phone.get(p)
+        if ed:
+            l["_endData"] = ed
+    return leads
+
+
+@app.route("/api/leads-chunk")
+def leads_chunk():
+    if not session.get("user_id"):
+        return jsonify({"success": False, "message": "Login required"}), 401
+
+    lead_type = request.args.get("type", "")
+    coll = LEAD_CHUNK_COLLECTIONS.get(lead_type)
+    if not coll:
+        return jsonify({"success": False, "message": "Invalid type"}), 400
+    try:
+        skip = max(0, int(request.args.get("skip", 0)))
+        limit = max(1, min(int(request.args.get("limit", 300)), 1000))
+    except ValueError:
+        return jsonify({"success": False, "message": "Invalid paging"}), 400
+
+    # first chunk of a (re)load = fresh snapshot; later chunks reuse it for 90s
+    if skip == 0 and request.args.get("fresh") == "1":
+        invalidate_cache(f"filtered_leads:{coll}")
+
+    data = get_filtered_leads(coll, ttl=90)
+    total = len(data)
+    hi = total - skip                      # newest are at the END of the list
+    chunk = [dict(d) for d in reversed(data[max(0, hi - limit):hi])] if hi > 0 else []
+    _attach_end_data(chunk)
+    return jsonify({"success": True, "type": lead_type, "total": total,
+                    "skip": skip, "data": chunk}), 200
+
 #single lead
 def clean_nan(data):
     for key, value in data.items():
@@ -2366,7 +2454,7 @@ def assigned_leads():
         for collection_name, lead_type in collection_type_map.items():
             docs = (
                 db[collection_name]
-                .find(query)
+                .find(query, LEAD_LIST_EXCLUDE)
                 .sort("AssignedAt", -1)
                 .limit(PER_COLLECTION_LIMIT)
             )
@@ -2384,6 +2472,7 @@ def assigned_leads():
         return doc.get("AssignedAt") or ""
 
     all_docs.sort(key=sort_key, reverse=True)
+    _attach_end_data(all_docs)
 
     return jsonify({"success": True, "data": all_docs})
 
@@ -3036,6 +3125,10 @@ def dashboard_followups():
     period = request.args.get("period", "today")
     range_start, range_end = get_followup_period_range(period)
 
+    _fc = _cache_store.get(f"dash_followups:{period}")
+    if _fc and request.args.get("fresh") != "1" and (time.time() - _fc[0]) < 20:
+        return jsonify(_fc[1]), 200
+
     now = datetime.utcnow()
 
     def parse_followup_date(s):
@@ -3141,12 +3234,14 @@ def dashboard_followups():
         traceback.print_exc()
         return jsonify({"success": False, "message": str(e)}), 500
 
-    return jsonify({
+    payload = {
         "success": True,
         "period": period,
         "count": len(followups_list),
         "followups": followups_list
-    }), 200
+    }
+    _cache_store[f"dash_followups:{period}"] = (time.time(), payload)
+    return jsonify(payload), 200
 
 
 @app.route("/api/dashboard-intent-leads", methods=["GET"])
@@ -3234,6 +3329,10 @@ def dashboard_overview():
         "buying": "Leads", "rental": "RentalLeads",
         "selling": "sellingLeads", "agent": "agentLeads"
     }
+
+    _dc = _cache_store.get(f"dash_overview:{period}")
+    if _dc and request.args.get("fresh") != "1" and (time.time() - _dc[0]) < 20:
+        return jsonify(_dc[1]), 200
 
     totals = {"buying": 0, "rental": 0, "selling": 0, "agent": 0, "other": 0}
     trend_counts = {}       # "YYYY-MM-DD" -> count
@@ -3396,7 +3495,7 @@ def dashboard_overview():
 
         top_locations = dict(sorted(location_counts.items(), key=lambda x: -x[1])[:5])
 
-        return jsonify({
+        payload = {
             "success": True,
             "period": period,
             "totals": {"total": total_leads, **totals},
@@ -3423,7 +3522,9 @@ def dashboard_overview():
             "trend": trend_counts,
             "status_breakdown": status_counts,
             "top_locations": top_locations
-        }), 200
+        }
+        _cache_store[f"dash_overview:{period}"] = (time.time(), payload)
+        return jsonify(payload), 200
 
     except Exception as e:
         import traceback
@@ -8208,9 +8309,13 @@ def groupdms_feed():
 # =====================================================================
 
 # ---- Config ----
-BIZAUTOMATION_API_URL = (os.getenv("BIZAUTOMATION_API_URL") or "https://app.bizautomation.io/api/v2/whatsapp-business/messages").strip()
-BIZAUTOMATION_API_KEY = (os.getenv("BIZAUTOMATION_API_KEY") or "").strip()
-DEFAULT_WA_PHONE_NUMBER_ID = (os.getenv("WA_PHONE_NUMBER_ID") or "").strip()
+PRAVAH_WP_BASE_URL = (os.getenv("PRAVAH_WP_BASE_URL") or "https://pravahai.sanjivanitechno.com/api/wa/v1").strip().rstrip("/")
+PRAVAH_WP_API_KEY = (os.getenv("PRAVAH_WP_API_KEY") or "").strip()
+PRAVAH_WP_NUMBER_ID = (os.getenv("PRAVAH_WP_NUMBER_ID") or "").strip()
+WEBHOOK_SIGNING_SECRET = (os.getenv("WEBHOOK_SIGINING_SECRET") or os.getenv("WEBHOOK_SIGNING_SECRET") or "").strip()
+
+# kept so any old reference to these names still works
+DEFAULT_WA_PHONE_NUMBER_ID = PRAVAH_WP_NUMBER_ID
 
 # All three "keys" now point at the same new provider key.
 MISTRAL_API_KEY3 = LLM_API_KEY
@@ -8548,11 +8653,12 @@ _last_wa_phone_no_id = None
 
 
 def get_wa_phone_no_id(explicit=None):
-    """phoneNoId priority: value from the webhook -> .env -> last one we saw."""
+    """PravaahAI puts the sender's Phone Number ID in the URL path.
+    Priority: .env (PRAVAH_WP_NUMBER_ID) -> value from the webhook -> last one we saw."""
+    if PRAVAH_WP_NUMBER_ID:
+        return PRAVAH_WP_NUMBER_ID
     if explicit:
         return str(explicit).strip()
-    if DEFAULT_WA_PHONE_NUMBER_ID:
-        return DEFAULT_WA_PHONE_NUMBER_ID
     try:
         doc = settings_collection.find_one({"_id": "wa_phone_no_id"})
         if doc and doc.get("value"):
@@ -8604,44 +8710,55 @@ def _log_wa_send(payload, ok, status_code, body):
         print(f"[wa-send] FAILED to={payload.get('to')} http={status_code} body={str(body)[:500]}")
 
 
-def _bizauto_send(payload):
-    """Single place that talks to the WhatsApp Business API. Raises with the REAL error body."""
-    if not BIZAUTOMATION_API_KEY:
-        raise RuntimeError("BIZAUTOMATION_API_KEY not configured in .env")
-    if not payload.get("phoneNoId"):
-        _log_wa_send(payload, False, None, "phoneNoId is empty")
-        raise RuntimeError("phoneNoId is empty - set WA_PHONE_NUMBER_ID in .env "
-                           "(or receive one inbound message so it is learned automatically)")
-    try:
-        resp = requests.post(
-            BIZAUTOMATION_API_URL,
-            json=payload,
-            headers={
-                "Authorization": f"Bearer {BIZAUTOMATION_API_KEY}",
-                "Content-Type": "application/json"
-            },
-            timeout=20
-        )
-    except requests.RequestException as e:
-        _log_wa_send(payload, False, None, f"network error: {e}")
-        raise
+def _pravaah_wa_send(payload, phone_no_id=None):
+    """Single place that talks to the PravaahAI WhatsApp API.
+    POST {BASE}/{PHONE_NUMBER_ID}/messages   header: X-API-Key
+    Raises with the REAL error body so failures are visible in logs."""
+    if not PRAVAH_WP_API_KEY:
+        raise RuntimeError("PRAVAH_WP_API_KEY not configured in .env")
+
+    number_id = get_wa_phone_no_id(phone_no_id)
+    log_payload = {**payload, "phoneNoId": number_id}
+    if not number_id:
+        _log_wa_send(log_payload, False, None, "phone number id is empty")
+        raise RuntimeError("PRAVAH_WP_NUMBER_ID is empty - set it in .env")
+
+    url = f"{PRAVAH_WP_BASE_URL}/{number_id}/messages"
+    headers = {"X-API-Key": PRAVAH_WP_API_KEY, "Content-Type": "application/json"}
+
+    resp = None
+    for attempt in (1, 2):
+        try:
+            resp = requests.post(url, json=payload, headers=headers, timeout=30)
+        except requests.RequestException as e:
+            _log_wa_send(log_payload, False, None, f"network error: {e}")
+            raise
+        if resp.status_code == 429 and attempt == 1:   # rate limit (120/min) -> wait once and retry
+            time.sleep(3)
+            continue
+        break
 
     try:
         body = resp.json()
     except ValueError:
         body = {"raw": (resp.text or "")[:500]}
 
-    soft_fail = isinstance(body, dict) and (
-        body.get("success") is False or str(body.get("status", "")).lower() in ("error", "failed")
-    )
+    soft_fail = isinstance(body, dict) and body.get("success") is False
     ok = resp.ok and not soft_fail
-    _log_wa_send(payload, ok, resp.status_code, body)
+    _log_wa_send(log_payload, ok, resp.status_code, body)
 
     if not resp.ok:
+        hint = ""
+        if resp.status_code == 409:
+            hint = " (24-hour window closed or WhatsApp not connected - an approved TEMPLATE is required)"
+        elif resp.status_code == 401:
+            hint = " (invalid PRAVAH_WP_API_KEY)"
+        elif resp.status_code == 404:
+            hint = " (PRAVAH_WP_NUMBER_ID is not yours)"
         raise requests.exceptions.HTTPError(
-            f"WhatsApp API HTTP {resp.status_code}: {str(body)[:500]}", response=resp)
+            f"PravaahAI HTTP {resp.status_code}{hint}: {str(body)[:500]}", response=resp)
     if soft_fail:
-        raise RuntimeError(f"WhatsApp API rejected the message: {str(body)[:500]}")
+        raise RuntimeError(f"PravaahAI rejected the message: {str(body)[:500]}")
     return body
 
 
@@ -8654,12 +8771,11 @@ def send_whatsapp_text(to_phone, text, phone_no_id=None):
     text = str(text or "").strip()
     if not text:
         raise RuntimeError("Empty message text - nothing to send")
-    return _bizauto_send({
+    return _pravaah_wa_send({
         "to": to,
-        "phoneNoId": get_wa_phone_no_id(phone_no_id),
         "type": "text",
-        "text": text[:4096]
-    })
+        "message": text[:4096]
+    }, phone_no_id)
 
 
 @app.route("/api/admin/wa-send-test", methods=["POST"])
@@ -8699,13 +8815,33 @@ def send_whatsapp_image(to_phone, image_url, caption="", phone_no_id=None):
     to = normalize_phone_91(to_phone)
     if not to:
         raise RuntimeError(f"Invalid destination number: {to_phone!r}")
-    return _bizauto_send({
+    return _pravaah_wa_send({
         "to": to,
-        "phoneNoId": get_wa_phone_no_id(phone_no_id),
         "type": "image",
-        "url": image_url,
+        "url": image_url,                     # must be a public https JPG/PNG, max 5 MB
         "caption": (caption or "")[:1024]
-    })
+    }, phone_no_id)
+
+
+def send_whatsapp_template(to_phone, template, body_vars=None, language="en_US",
+                           header_url=None, header_text=None, button_var=None, phone_no_id=None):
+    """Use this when the 24-hour window is closed (follow-ups, brand-new numbers).
+    `template` must be an APPROVED template name from PravaahAI."""
+    if is_number_blocked(to_phone):
+        raise RuntimeError("Number is blocked / opted out - message not sent")
+    to = normalize_phone_91(to_phone)
+    if not to:
+        raise RuntimeError(f"Invalid destination number: {to_phone!r}")
+    payload = {"to": to, "type": "template", "template": template, "language": language}
+    if body_vars:
+        payload["body_vars"] = [str(v) for v in body_vars]
+    if header_url:
+        payload["header_url"] = header_url
+    if header_text:
+        payload["header_text"] = header_text
+    if button_var:
+        payload["button_var"] = button_var
+    return _pravaah_wa_send(payload, phone_no_id)
 
 def build_property_caption(prop):
     """
@@ -9775,6 +9911,36 @@ def handle_incoming_wa_message(sender_phone, sender_name, user_text, recipient_p
 # UPDATED WEBHOOK — dispatches inbound text messages to the AI agent
 # (replaces the earlier bare-bones version)
 # ---------------------------------------------------------------------
+# ---------------------------------------------------------------------
+# PravaahAI INBOUND WEBHOOK (same URL: /webhook/nishahomes-ai)
+# - verifies X-PravaahAI-Signature (HMAC-SHA256 of  timestamp + "." + raw body)
+# - ignores duplicate deliveries (PravaahAI retries up to 3x on 5xx/429/timeout)
+# - always answers fast with 2xx; the AI work runs in a background thread
+# ---------------------------------------------------------------------
+wa_webhook_events_collection = db["waWebhookEvents"]
+try:
+    wa_webhook_events_collection.create_index("eventId", unique=True)
+    wa_webhook_events_collection.create_index("at", expireAfterSeconds=3 * 24 * 3600)
+except Exception as _wev_err:
+    print(f"[startup] waWebhookEvents index warning: {_wev_err}")
+
+
+def _verify_pravaah_signature(raw_body, ts, sig):
+    if not WEBHOOK_SIGNING_SECRET:
+        print("[wa-webhook] WARNING: WEBHOOK_SIGINING_SECRET not set - signature NOT verified")
+        return True
+    if not ts or not sig:
+        return False
+    import hmac as _hmac
+    import hashlib as _hashlib
+    expected = "sha256=" + _hmac.new(
+        WEBHOOK_SIGNING_SECRET.encode("utf-8"),
+        ts.encode("utf-8") + b"." + raw_body,
+        _hashlib.sha256
+    ).hexdigest()
+    return _hmac.compare_digest(sig, expected)
+
+
 @app.route("/webhook/nishahomes-ai", methods=["GET", "POST"])
 def nishahomes_ai_webhook():
     if request.method == "GET":
@@ -9786,51 +9952,63 @@ def nishahomes_ai_webhook():
         return jsonify({"status": "ok", "message": "Nisha Homes AI webhook is live"}), 200
 
     try:
-        body = request.get_json(silent=True) or {}
+        raw_body = request.get_data() or b""
+
+        if not _verify_pravaah_signature(
+                raw_body,
+                request.headers.get("X-PravaahAI-Timestamp", ""),
+                request.headers.get("X-PravaahAI-Signature", "")):
+            print("[wa-webhook] REJECTED - bad signature")
+            return jsonify({"success": False, "message": "Bad signature"}), 401
+
+        body = request.get_json(silent=True, force=True) or {}
 
         now = datetime.utcnow()
-        entry = {
+        _store_webhook_payload({
             "receivedAt": now.isoformat() + "Z",
             "receivedAtFormatted": format_ist(now),
             "method": "POST",
             "sourceIp": request.headers.get("X-Forwarded-For", request.remote_addr),
             "body": body
-        }
-        _store_webhook_payload(entry)
+        })
 
-        data_node = (body or {}).get("data") or {}
-        event = (body or {}).get("event")
+        event = body.get("event")
+        if event != "message.received":
+            print(f"[wa-webhook] ignored event={event!r}")
+            return jsonify({"success": True}), 200
 
-        if event == "message" and data_node:
-            msg_type = data_node.get("messageType")
-            sender_phone = data_node.get("senderPhoneNumber")
-            sender_name = data_node.get("senderName")
-            recipient_phone_id = (data_node.get("recipientPhoneNumberId")
-                                  or data_node.get("phoneNumberId")
-                                  or data_node.get("phoneNoId"))
-            content = data_node.get("content") or {}
-            raw_text = content.get("text") if msg_type == "text" else ""
-            if isinstance(raw_text, dict):
-                raw_text = raw_text.get("body") or ""
-            text = str(raw_text or "").strip()
+        msg = body.get("message") or {}
 
-            if sender_phone and msg_type == "text" and text:
-                threading.Thread(
-                    target=handle_incoming_wa_message,
-                    args=(sender_phone, sender_name, text, recipient_phone_id),
-                    daemon=True,
-                    name="wa-ai-handler"
-                ).start()
-            else:
-                print(f"[wa-webhook] message ignored (type={msg_type!r}, has_sender={bool(sender_phone)}, has_text={bool(text)})")
+        # duplicate protection (event_id == WhatsApp message id)
+        event_id = body.get("event_id") or msg.get("id")
+        if event_id:
+            try:
+                wa_webhook_events_collection.insert_one({"eventId": event_id, "at": now})
+            except DuplicateKeyError:
+                print(f"[wa-webhook] duplicate event {event_id} ignored")
+                return jsonify({"success": True, "duplicate": True}), 200
+
+        msg_type = msg.get("type")
+        sender_phone = body.get("from")
+        sender_name = body.get("contact_name")
+        recipient_phone_id = body.get("phone_number_id")
+        # message.text = the text OR the caption OR the tapped button title
+        text = str(msg.get("text") or "").strip()
+
+        if sender_phone and text:
+            threading.Thread(
+                target=handle_incoming_wa_message,
+                args=(sender_phone, sender_name, text, recipient_phone_id),
+                daemon=True,
+                name="wa-ai-handler"
+            ).start()
         else:
-            # delivery-status events often carry the real failure reason (e.g. outside 24h window)
-            print(f"[wa-webhook] non-message event ignored: event={event!r} body={json.dumps(body, default=str)[:400]}")
+            print(f"[wa-webhook] message ignored (type={msg_type!r}, has_sender={bool(sender_phone)}, has_text={bool(text)})")
 
     except Exception:
         import traceback
         traceback.print_exc()
-        return jsonify({"success": False}), 200
+        return jsonify({"success": False}), 200   # never trigger a retry storm
 
     return jsonify({"success": True}), 200
 
@@ -9950,6 +10128,7 @@ team_webhooks_collection.create_index("employeeNumber")
 team_webhook_messages_collection = db["teamWebhookMessages"]
 team_webhook_messages_collection.create_index([("token", 1), ("number", 1), ("timestamp", 1)])
 team_webhook_messages_collection.create_index([("token", 1), ("messageId", 1)], unique=True, sparse=True)
+team_webhook_messages_collection.create_index([("employeeNumber", 1), ("timestamp", 1)])
  
 LEAD_FLAG_COLLECTIONS = ["Leads", "RentalLeads", "sellingLeads", "agentLeads"]
  
@@ -11100,7 +11279,9 @@ def normalize_wirebase_event(body, token):
     direction = body.get("direction") or ("out" if event == "message.sent" else "in")
     number = (m.get("to") if direction == "out" else m.get("from")) or m.get("from") or m.get("to")
     return {
-        "number": number, "message": m.get("text"), "messageId": m.get("id"),
+        "number": number,
+        "message": m.get("text") or (f"[{m.get('type')}]" if m.get("type") and str(m.get("type")).lower() != "text" else None),
+        "messageId": m.get("id"),
         "timestamp": m.get("timestamp"), "direction": direction,
         "isGroup": bool(body.get("isGroup")), "groupId": body.get("groupId"),
         "pushName": body.get("pushName"), "instanceId": body.get("instanceId"),
@@ -11717,6 +11898,157 @@ def activity_list():
         traceback.print_exc()
         return jsonify({"success": False, "message": str(e)}), 500
 
+
+# =====================================================================
+# WHATSAPP MESSAGING REPORT - team members connected via Wirebase
+# received / sent / unique customers, per member, for a time window
+# =====================================================================
+def get_wa_report_range(period):
+    """(start_utc, end_utc). Day windows use IST midnight."""
+    now = datetime.utcnow()
+    off = timedelta(hours=5, minutes=30)
+    if period == "last_24h":
+        return now - timedelta(hours=24), now
+    if period == "last_48h":
+        return now - timedelta(hours=48), now
+    if period == "last_7d":
+        return now - timedelta(days=7), now
+    ist_midnight = get_ist_now().replace(hour=0, minute=0, second=0, microsecond=0)
+    if period == "yesterday":
+        return ist_midnight - timedelta(days=1) - off, ist_midnight - off
+    if period == "this_month":
+        return ist_midnight.replace(day=1) - off, now
+    return ist_midnight - off, now          # "today"
+
+
+def _wa_connected_members(connected_only=True):
+    """Active admin/emp members that have a Wirebase instance."""
+    whs = list(team_webhooks_collection.find(
+        {"instanceId": {"$exists": True, "$nin": [None, ""]}},
+        {"employeeNumber": 1, "waStatus": 1, "waPhone": 1}
+    ))
+    if not whs:
+        return []
+    team = {m["Employee number"]: m for m in db["teamAssign"].find(
+        {"Employee number": {"$in": [w["employeeNumber"] for w in whs]},
+         "roll": {"$in": ["admin", "emp"]}, "Active": {"$ne": False}},
+        {"Employee name": 1, "Employee number": 1}
+    )}
+    out = []
+    for w in whs:
+        m = team.get(w["employeeNumber"])
+        if not m:
+            continue
+        state = "connected" if w.get("waStatus") == "connected" else "disconnected"
+        if connected_only and state != "connected":
+            continue
+        out.append({"number": w["employeeNumber"], "name": m.get("Employee name") or "Unknown",
+                    "state": state, "phone": w.get("waPhone")})
+    out.sort(key=lambda x: x["name"].lower())
+    return out
+
+
+@app.route("/api/activity/whatsapp-report", methods=["GET"])
+def activity_whatsapp_report():
+    if session.get("role") not in ("admin", "emp"):
+        return jsonify({"success": False, "message": "Staff only"}), 403
+    try:
+        period = request.args.get("period", "today")
+        connected_only = request.args.get("connected_only", "1") == "1"
+        start, end = get_wa_report_range(period)
+        members = _wa_connected_members(connected_only)
+
+        stats = {m["number"]: {"incoming": 0, "outgoing": 0, "contacts": set(),
+                               "replied": set(), "last": None} for m in members}
+        team_contacts = set()
+
+        if stats:
+            pipeline = [
+                {"$match": {"employeeNumber": {"$in": list(stats.keys())},
+                            "timestamp": {"$gte": start, "$lte": end},
+                            "isGroup": {"$ne": True}}},
+                {"$group": {"_id": {"e": "$employeeNumber", "n": "$number",
+                                    "d": {"$ifNull": ["$direction", "in"]}},
+                            "c": {"$sum": 1}, "last": {"$max": "$timestamp"}}}
+            ]
+            for r in team_webhook_messages_collection.aggregate(pipeline, allowDiskUse=True):
+                k = r["_id"]
+                s = stats.get(k["e"])
+                if not s:
+                    continue
+                s["contacts"].add(k["n"])
+                team_contacts.add(k["n"])
+                if k["d"] == "out":
+                    s["outgoing"] += r["c"]
+                else:
+                    s["incoming"] += r["c"]
+                    s["replied"].add(k["n"])
+                if r.get("last") and (s["last"] is None or r["last"] > s["last"]):
+                    s["last"] = r["last"]
+
+        data = []
+        for m in members:
+            s = stats[m["number"]]
+            data.append({
+                "number": m["number"], "name": m["name"], "state": m["state"], "phone": m["phone"],
+                "incoming": s["incoming"], "outgoing": s["outgoing"],
+                "total": s["incoming"] + s["outgoing"],
+                "contacts": len(s["contacts"]), "replied": len(s["replied"]),
+                "lastAt": format_ist(s["last"]) if s["last"] else None
+            })
+        data.sort(key=lambda x: (-x["total"], x["name"].lower()))
+
+        return jsonify({
+            "success": True, "period": period,
+            "rangeText": f"{format_ist(start)}  →  {format_ist(end)} (IST)",
+            "totals": {"incoming": sum(d["incoming"] for d in data),
+                       "outgoing": sum(d["outgoing"] for d in data),
+                       "contacts": len(team_contacts), "members": len(data)},
+            "data": data
+        }), 200
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({"success": False, "message": str(e)}), 500
+
+
+@app.route("/api/activity/whatsapp-report/<int:emp_number>", methods=["GET"])
+def activity_whatsapp_report_detail(emp_number):
+    """Per-customer breakdown for ONE member."""
+    if session.get("role") not in ("admin", "emp"):
+        return jsonify({"success": False, "message": "Staff only"}), 403
+    try:
+        start, end = get_wa_report_range(request.args.get("period", "today"))
+        pipeline = [
+            {"$match": {"employeeNumber": emp_number,
+                        "timestamp": {"$gte": start, "$lte": end},
+                        "isGroup": {"$ne": True}}},
+            {"$group": {
+                "_id": "$number",
+                "incoming": {"$sum": {"$cond": [{"$eq": ["$direction", "out"]}, 0, 1]}},
+                "outgoing": {"$sum": {"$cond": [{"$eq": ["$direction", "out"]}, 1, 0]}},
+                "last": {"$max": "$timestamp"},
+                "pushName": {"$max": {"$cond": [{"$eq": ["$direction", "out"]}, None, "$pushName"]}},
+                "leadName": {"$max": "$leadName"},
+                "isLead": {"$max": "$isLead"}
+            }},
+            {"$sort": {"last": -1}},
+            {"$limit": 500}
+        ]
+        customers = []
+        for r in team_webhook_messages_collection.aggregate(pipeline, allowDiskUse=True):
+            customers.append({
+                "number": r["_id"],
+                "name": r.get("leadName") or r.get("pushName") or r["_id"],
+                "isLead": bool(r.get("isLead")),
+                "incoming": r["incoming"], "outgoing": r["outgoing"],
+                "lastAt": format_ist(r["last"]) if r.get("last") else "-"
+            })
+        return jsonify({"success": True, "count": len(customers), "customers": customers}), 200
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({"success": False, "message": str(e)}), 500
 
 @app.route("/api/activity/site-visit", methods=["POST"])
 def activity_site_visit():

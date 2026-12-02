@@ -2877,25 +2877,17 @@ setInterval(flushCallQueue, 30000);
 /* ═══════════════════════════════════
    LOAD END-DATA
 ═══════════════════════════════════ */
-async function loadEndData(){
-  try{
-    const res = await fetch(END_DATA_API);
-    const records = await res.json();
-    const newMap = {};
-    if(Array.isArray(records)){
-      records.forEach(r=>{
-        const num = digitsOnly(String(r.Number||''));
-        if(num) newMap[num] = r;
-        if(num.length>10) newMap[num.slice(-10)] = r;
-        if(r.LeadId) newMap['id_'+r.LeadId] = r;
-      });
-    }
-    endDataMap = newMap;
-    endDataLoaded = true;
-  }catch(e){
-    console.warn('end-data load failed, keeping previous data',e);
-    endDataLoaded = true;
+/* End-data now arrives WITH each lead chunk. These two helpers replace the old
+   "download the entire endData collection" call. */
+async function loadEndData(){ /* legacy no-op */ }
+
+function indexEndData(r){
+  const num = digitsOnly(String(r.Number||''));
+  if(num){
+    endDataMap[num] = r;
+    if(num.length>10) endDataMap[num.slice(-10)] = r;
   }
+  if(r.LeadId) endDataMap['id_'+r.LeadId] = r;
 }
 
 function getEndData(phoneRaw, leadId){
@@ -2963,6 +2955,7 @@ async function loadAssignedLeads(){
     const res = await fetch(`${BASE}/assigned-leads`);
     const d = await res.json();
     assignedLeadsFlat = d.data || [];
+    assignedLeadsFlat.forEach(l=>{ if(l._endData){ indexEndData(l._endData); delete l._endData; } });
     document.getElementById('sidebarAssignedCount').textContent = assignedLeadsFlat.length;
     applyAssignedFilter();
   }catch(e){
@@ -3241,55 +3234,79 @@ document.getElementById('topbarSearch').addEventListener('input',function(){
 /* ═══════════════════════════════════
    LOAD ALL LEADS
 ═══════════════════════════════════ */
+const LEAD_CHUNK_SIZE = 300;
+let leadsLoading = false, leadsReloadQueued = false;
+let leadsLoadedCount = 0, leadsGrandTotal = 0, leadsRenderTimer = null;
+
+function scheduleLeadsRender(){          // re-render at most 4x/second while chunks stream in
+  if(leadsRenderTimer) return;
+  leadsRenderTimer = setTimeout(()=>{ leadsRenderTimer = null; applyFilter(true); }, 250);
+}
+
+async function fetchLeadChunks(type, onChunk){
+  let skip = 0, total = null;
+  while(total === null || skip < total){
+    const res = await fetch(`${BASE}/leads-chunk?type=${type}&skip=${skip}&limit=${LEAD_CHUNK_SIZE}${skip===0?'&fresh=1':''}`);
+    const d = await res.json();
+    if(!d.success) throw new Error(d.message || 'chunk failed');
+    total = d.total;
+    onChunk(d.data || [], d.total);
+    if(!d.data || !d.data.length) break;
+    skip += d.data.length;
+  }
+}
+
 async function loadAllLeads(keepPage){
-  showLoader();
+  if(HIDE_ALL_LEADS){
+    loadDaiList();
+    document.getElementById('sidebarLeadCount').textContent = 0;
+    return;
+  }
+  if(leadsLoading){ leadsReloadQueued = true; return; }   // already loading -> reload once more after
+  leadsLoading = true;
+
   const savedPage = currentPage;
+  const progressive = flatLeads.length === 0;      // first load: show leads as they arrive
+  const types = ['buying','rental','selling','agent'];
+  const buckets = {buying:[],rental:[],selling:[],agent:[],other:[]};
+  const grand = {};
+  let loaded = 0;
+  leadsLoadedCount = 0; leadsGrandTotal = 0;
+  const rebuild = () => [...buckets.buying,...buckets.rental,...buckets.selling,...buckets.agent,...buckets.other];
+
+  const daiP = loadDaiList();
+
   try{
-    await Promise.allSettled([
-      loadEndData(),
-      loadDaiList(),
-      (async()=>{
-        if(HIDE_ALL_LEADS) return;
-        const types=['buying','rental','selling','agent'];
-        const results = await Promise.allSettled(types.map(async t=>{
-          const res = await fetch(API[t]);
-          let data = await res.json();
-          data = data.reverse();
-          // _sourceType = which API/collection this lead physically lives in (needed for edit/delete/assign)
-          // _leadType   = the filter category, derived from the ACTUAL LeadType field on the record
-          data = data.map(l=>({...l,_sourceType:t,_leadType:normalizeLeadType(l.LeadType)}));
-          return {t, data};
-        }));
+    const results = await Promise.allSettled(types.map(t => fetchLeadChunks(t, (items,total)=>{
+      grand[t] = total;
+      leadsGrandTotal = Object.values(grand).reduce((a,b)=>a+b,0);
+      items.forEach(l=>{
+        if(l._endData){ indexEndData(l._endData); delete l._endData; }
+        l._sourceType = t;                              // collection it lives in
+        l._leadType = normalizeLeadType(l.LeadType);    // filter category
+        (buckets[l._leadType] || buckets.other).push(l);
+      });
+      loaded += items.length; leadsLoadedCount = loaded;
+      if(progressive){
+        flatLeads = rebuild();
+        document.getElementById('sidebarLeadCount').textContent = leadsGrandTotal;
+        scheduleLeadsRender();
+      }
+    })));
+    results.forEach(r => { if(r.status==='rejected') console.warn('lead chunk load failed', r.reason); });
 
-        const buckets = {buying:[],rental:[],selling:[],agent:[],other:[]};
-        results.forEach(r=>{
-          if(r.status==='fulfilled'){
-            r.value.data.forEach(l=>{
-              (buckets[l._leadType] || buckets.other).push(l);
-            });
-          }else{
-            console.warn('Failed to refresh leads', r.reason);
-          }
-        });
-        allLeads = buckets;
-      })()
-    ]);
-
-    flatLeads = [
-      ...(allLeads.buying||[]),
-      ...(allLeads.rental||[]),
-      ...(allLeads.selling||[]),
-      ...(allLeads.agent||[]),
-      ...(allLeads.other||[])
-    ];
-
+    allLeads = buckets;
+    flatLeads = rebuild();
+    await daiP;
     document.getElementById('sidebarLeadCount').textContent = flatLeads.length;
-    if(keepPage) currentPage = savedPage;
-    applyFilter(keepPage);
   }catch(e){
     console.error(e);
   }finally{
-    hideLoader();
+    leadsLoading = false;
+    if(leadsRenderTimer){ clearTimeout(leadsRenderTimer); leadsRenderTimer = null; }
+    if(keepPage) currentPage = savedPage;
+    applyFilter(keepPage || progressive);
+    if(leadsReloadQueued){ leadsReloadQueued = false; loadAllLeads(true); }
   }
 }
 
@@ -3328,7 +3345,8 @@ function renderTable(){
   const total = filteredLeads.length;
 
   document.getElementById('leadsPageSubtitle').textContent =
-    `${total} lead${total!==1?'s':''} · ${currentFilter==='all'?'All types':getTypeLabel(currentFilter)}`;
+    `${total} lead${total!==1?'s':''} · ${currentFilter==='all'?'All types':getTypeLabel(currentFilter)}` +
+    (leadsLoading ? ` · loading… ${leadsLoadedCount}/${leadsGrandTotal}` : '');
 
   if(total===0){
     tbody.innerHTML = `<tr><td colspan="9"><div class="empty-state"><div class="empty-state-icon">📭</div><h3>No leads found</h3><p>Try adjusting your filters</p></div></td></tr>`;
@@ -3848,10 +3866,10 @@ const DASH_PERIOD_LABELS = {
 };
 let currentDashPeriod = 'lifetime';
 
-async function loadDashboardOverview(period){
+async function loadDashboardOverview(period, fresh){
   currentDashPeriod = period || 'lifetime';
   try{
-    const res = await fetch(`${BASE}/dashboard-overview?period=${encodeURIComponent(currentDashPeriod)}`);
+       const res = await fetch(`${BASE}/dashboard-overview?period=${encodeURIComponent(currentDashPeriod)}${fresh?'&fresh=1':''}`);
     const d = await res.json();
     if(!d.success) return;
 
@@ -4531,10 +4549,13 @@ document.getElementById('callLogForm').addEventListener('submit',async e=>{
       if(prev) prev.classList.add('active');
       previousModalBeforeCallLog = null;
     }
-    endDataMap={}; await loadEndData();
+    if(logData && logData.data){            // show the new call status immediately
+      indexEndData(logData.data);
+      renderTable(); renderMobileCards(); renderAssignedTable(); renderAssignedCards();
+    }
     loadAllLeads(true);
     loadAssignedLeads();
-    loadDashboardOverview(currentDashPeriod);
+   loadDashboardOverview(currentDashPeriod, true);
     loadOwnerLeads(true);   // refresh owner cards (call status / auto "Contacted")
   }catch(err){console.error(err);alert('Failed')}
   finally{hideLoader()}
@@ -5855,20 +5876,26 @@ setInterval(()=>{
 }, 30000);
 
 
+/* ═══ BOOT: open the CRM instantly, stream everything else in behind it ═══ */
+hideLoader();
 window.addEventListener('load',()=>{
+  // stage 1: dashboard numbers (what you see first)
+  loadDashboardOverview('lifetime');
+  flushCallQueue();
+  // stage 2: remaining dashboard widgets + small stuff
   setTimeout(()=>{
-    hideLoader();
-    loadAllLeads();
-    loadAssignedLeads();
-    setDashPeriod('lifetime');   // change to 'this_month' if you want that as the default
-    flushCallQueue();
+    loadDashboardFollowups('lifetime');
+    loadRrAssign();
     loadReportAlerts();
     loadWaStatus();
-    loadRrAssign();     // admin: round robin assignment counts
-    loadOwnerLeads();   // fills the "Owner Leads" sidebar badge
-        const _h = (location.hash || '').replace('#','');
-    if(['dashboard','leads','assigned','owners'].includes(_h)) switchPage(_h);   // links from Manage Team
-  },600);
+    loadOwnerLeads();
+  }, 500);
+  // stage 3: lists, in chunks, in the background (never blocks the screen)
+  setTimeout(()=>{ loadAssignedLeads(); }, 1100);
+  setTimeout(()=>{ loadAllLeads(); }, 1800);
+
+  const _h = (location.hash || '').replace('#','');
+  if(['dashboard','leads','assigned','owners'].includes(_h)) switchPage(_h);   // links from Manage Team
 });
 
 
@@ -6074,7 +6101,7 @@ async function svAction(kind, id){
     if(!d.success){ alert(d.message || 'Action failed'); return; }
     loadSiteVisits();
     loadSiteVisitSummary();
-    loadDashboardOverview(currentDashPeriod);
+    loadDashboardOverview(currentDashPeriod, true);
   }catch(e){ console.error(e); alert('Action failed'); }
 }
 
