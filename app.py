@@ -3142,6 +3142,11 @@ def dashboard_stats():
 
         return jsonify(cached_swr("dashboard_stats_basic", 15, _compute)), 200
 
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({"success": False, "message": str(e)}), 500
+
 
 # =============================
 # NEW: FOLLOW-UPS DUE TODAY / THIS WEEK (for admin dashboard widget)
