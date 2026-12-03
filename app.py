@@ -214,6 +214,20 @@ def ensure_indexes():
         activity_collection.create_index("activity_type")
         activity_collection.create_index("date_only")
 
+        # ---- PERF: extra indexes for the slow endpoints ----
+        for _cn in ["Leads", "RentalLeads", "sellingLeads", "agentLeads"]:
+            _c = db[_cn]
+            _c.create_index([("DateObj", -1), ("_id", -1)])          # leads-chunk paging
+            _c.create_index([("AssignToNumber", 1), ("AssignedAt", -1)])  # assigned leads
+            _c.create_index("lastUserMsgAtUTC")                      # inbox
+        db["callLogs"].create_index([("CalledByNumber", 1), ("CreatedAt", -1)])
+        db["callLogs"].create_index([("CalledBy", 1), ("CreatedAt", -1)])
+        db["callLogs"].create_index([("Number", 1), ("CreatedAt", -1)])
+        db["endData"].create_index("Customer Response")
+        db["endData"].create_index("Status")
+        projects_collection.create_index([("status", 1), ("createdAt", -1)])
+        activity_collection.create_index("start_time")
+
         print("[startup] Indexes ensured.")
     except Exception as idx_err:
         print(f"[startup] Index creation warning (non-fatal): {idx_err}")
@@ -241,6 +255,40 @@ def cached(key, ttl_seconds, compute_fn):
 
 def invalidate_cache(key):
     _cache_store.pop(key, None)
+
+
+# PERF: stale-while-revalidate. Users get the cached answer INSTANTLY, even if it
+# is a bit old; the refresh happens in a background thread. Only the very first
+# call (cold cache) ever waits for the DB.
+_swr_refreshing = set()
+_swr_lock = threading.Lock()
+
+def cached_swr(key, ttl_seconds, compute_fn, max_stale_seconds=900):
+    now = time.time()
+    hit = _cache_store.get(key)
+    if hit:
+        age = now - hit[0]
+        if age < ttl_seconds:
+            return hit[1]
+        if age < max_stale_seconds:
+            with _swr_lock:
+                start_refresh = key not in _swr_refreshing
+                if start_refresh:
+                    _swr_refreshing.add(key)
+            if start_refresh:
+                def _bg():
+                    try:
+                        _cache_store[key] = (time.time(), compute_fn())
+                    except Exception as e:
+                        print(f"[cache] background refresh failed for {key}: {e}")
+                    finally:
+                        with _swr_lock:
+                            _swr_refreshing.discard(key)
+                threading.Thread(target=_bg, daemon=True, name="swr-refresh").start()
+            return hit[1]
+    value = compute_fn()
+    _cache_store[key] = (time.time(), value)
+    return value
 
 
 # Helper function
@@ -355,9 +403,15 @@ def restrict_partner_access():
     # even if their browser still holds a valid cookie.
     if session.get("user_id") and not request.path.startswith(SESSION_CHECK_SKIP_PREFIXES):
         try:
-            member = db["teamAssign"].find_one(
-                {"_id": ObjectId(session["user_id"])},
-                {"roll": 1, "Active": 1, "password": 1, "Employee name": 1, "Employee number": 1}
+            _uid = session["user_id"]
+            # PERF: cached 10s per user -> no Mongo round-trip on every API call.
+            # (deleted/deactivated users are still logged out within 10 seconds)
+            member = cached(
+                f"sess_member:{_uid}", 10,
+                lambda: db["teamAssign"].find_one(
+                    {"_id": ObjectId(_uid)},
+                    {"roll": 1, "Active": 1, "password": 1, "Employee name": 1, "Employee number": 1}
+                )
             )
         except Exception as e:
             # Invalid id format -> bad session. Mongo down -> fail open (don't log everyone out).
@@ -452,44 +506,63 @@ LEAD_LIST_EXCLUDE = {
     "AssignmentHistory": 0, "TeamChatSummary": 0, "AICallRequirementsRaw": 0,
 }
 
+def _compute_filtered_leads(collection_name):
+    now = datetime.utcnow()
+    coll = db[collection_name]
+
+    fast_docs = list(coll.find(
+        {"DateObj": {"$gte": JULY_2026_START, "$lte": now}},
+        LEAD_LIST_EXCLUDE
+    ))
+
+    # legacy docs not yet backfilled (empty after backfill_date_obj has run once)
+    legacy_docs = list(coll.find({"DateObj": {"$exists": False}}, LEAD_LIST_EXCLUDE))
+    kept_legacy = []
+    for d in legacy_docs:
+        parsed = parse_lead_date(d.get("Date")) or parse_created_at_str(d.get("Created At"))
+        if parsed and JULY_2026_START <= parsed <= now:
+            kept_legacy.append(d)
+
+    return [serialize_doc(d) for d in (fast_docs + kept_legacy)]
+
+
 def get_filtered_leads(collection_name, ttl=15):
-    """PERF: heavy fields excluded + 15s cache."""
+    """PERF: stale-while-revalidate cache (instant responses)."""
+    return cached_swr(f"filtered_leads:{collection_name}", ttl,
+                      lambda: _compute_filtered_leads(collection_name))
+
+
+def _leads_json_bytes(collection_name, ttl=15):
+    """PERF: the finished JSON is cached, so jsonify() of thousands of
+    leads is NOT repeated on every request."""
     def _compute():
-        now = datetime.utcnow()
-        coll = db[collection_name]
+        return json.dumps(_compute_filtered_leads(collection_name), default=str).encode("utf-8")
+    return cached_swr(f"filtered_leads_json:{collection_name}", ttl, _compute)
 
-        fast_docs = list(coll.find(
-            {"DateObj": {"$gte": JULY_2026_START, "$lte": now}},
-            LEAD_LIST_EXCLUDE
-        ))
 
-        legacy_docs = list(coll.find({"DateObj": {"$exists": False}}, LEAD_LIST_EXCLUDE))
-        kept_legacy = []
-        for d in legacy_docs:
-            parsed = parse_lead_date(d.get("Date")) or parse_created_at_str(d.get("Created At"))
-            if parsed and JULY_2026_START <= parsed <= now:
-                kept_legacy.append(d)
-
-        return [serialize_doc(d) for d in (fast_docs + kept_legacy)]
-
-    return cached(f"filtered_leads:{collection_name}", ttl, _compute)
+def leads_json_response(collection_name):
+    return Response(_leads_json_bytes(collection_name), mimetype="application/json")
 
 
 def backfill_date_obj(collection_name):
-    """ONE-TIME (per collection) migration: adds an indexed real-datetime
-    DateObj field to every doc that doesn't have one yet, parsed from
-    'Date' (falls back to 'Created At'). After running this once per
-    collection, get_filtered_leads() runs as a single indexed query with
-    no Python fallback needed."""
+    """Adds the indexed DateObj to every doc that has none. Bulk writes.
+    Unparseable dates get DateObj=None so they are never re-scanned
+    (they were always hidden from the lists anyway). Safe to re-run."""
+    from pymongo import UpdateOne
     coll = db[collection_name]
-    docs = list(coll.find({"DateObj": {"$exists": False}}, {"Date": 1, "Created At": 1}))
-    updated = 0
-    for d in docs:
+    ops, scanned, updated = [], 0, 0
+    for d in coll.find({"DateObj": {"$exists": False}}, {"Date": 1, "Created At": 1}):
+        scanned += 1
         parsed = parse_lead_date(d.get("Date")) or parse_created_at_str(d.get("Created At"))
         if parsed:
-            coll.update_one({"_id": d["_id"]}, {"$set": {"DateObj": parsed}})
             updated += 1
-    return {"scanned": len(docs), "updated": updated}
+        ops.append(UpdateOne({"_id": d["_id"]}, {"$set": {"DateObj": parsed}}))
+        if len(ops) >= 1000:
+            coll.bulk_write(ops, ordered=False)
+            ops = []
+    if ops:
+        coll.bulk_write(ops, ordered=False)
+    return {"scanned": scanned, "updated": updated}
 
 
 @app.route("/api/admin/backfill-date-obj", methods=["POST"])
@@ -1883,7 +1956,7 @@ def upload():
 # instead of fetching the entire collection and filtering in Python.
 @app.route("/api/leads")
 def leads():
-    return jsonify(get_filtered_leads("Leads"))
+    return leads_json_response("Leads")
 
     
 
@@ -1954,14 +2027,24 @@ def leads_chunk():
     except ValueError:
         return jsonify({"success": False, "message": "Invalid paging"}), 400
 
-    # first chunk of a (re)load = fresh snapshot; later chunks reuse it for 90s
-    if skip == 0 and request.args.get("fresh") == "1":
-        invalidate_cache(f"filtered_leads:{coll}")
+    # PERF: real indexed Mongo paging (DateObj desc, _id desc) - only the 300 docs
+    # needed are read. No more loading + serializing the entire collection.
+    coll_obj = db[coll]
+    now = datetime.utcnow()
+    query = {"DateObj": {"$gte": JULY_2026_START, "$lte": now}}
 
-    data = get_filtered_leads(coll, ttl=90)
-    total = len(data)
-    hi = total - skip                      # newest are at the END of the list
-    chunk = [dict(d) for d in reversed(data[max(0, hi - limit):hi])] if hi > 0 else []
+    if skip == 0 and request.args.get("fresh") == "1":
+        invalidate_cache(f"lead_total:{coll}")
+    total = cached_swr(
+        f"lead_total:{coll}", 20,
+        lambda: coll_obj.count_documents(
+            {"DateObj": {"$gte": JULY_2026_START, "$lte": datetime.utcnow()}})
+    )
+
+    docs = list(coll_obj.find(query, LEAD_LIST_EXCLUDE)
+                .sort([("DateObj", -1), ("_id", -1)])
+                .skip(skip).limit(limit))
+    chunk = [serialize_doc(d) for d in docs]
     _attach_end_data(chunk)
     return jsonify({"success": True, "type": lead_type, "total": total,
                     "skip": skip, "data": chunk}), 200
@@ -2062,17 +2145,17 @@ def hofcorders():
 # CHANGED: now uses get_filtered_leads()
 @app.route("/api/rental-leads")
 def rental_leads():
-    return jsonify(get_filtered_leads("RentalLeads"))
+    return leads_json_response("RentalLeads")
 
 # CHANGED: now uses get_filtered_leads()
 @app.route("/api/agent-leads")
 def agent_leads():
-    return jsonify(get_filtered_leads("agentLeads"))
+    return leads_json_response("agentLeads")
 
 # CHANGED: now uses get_filtered_leads()
 @app.route("/api/selling-leads")
 def selling_leads():
-    return jsonify(get_filtered_leads("sellingLeads"))
+    return leads_json_response("sellingLeads")
 
 @app.route("/api/end-data")
 def get_end_data():
@@ -2093,7 +2176,7 @@ def get_end_data():
         return jsonify({"error": "Not found"}), 404
 
     # If no number -> return all leads
-    leads = list(collection.find())
+    leads = list(collection.find({}, {"CallHistory": 0, "RecentLogs": 0}))
     return jsonify([serialize_doc(l) for l in leads])
 
 
@@ -2890,7 +2973,7 @@ def add_call_log():
         lead_type = data.get("leadType")
         collection_name = COLLECTION_MAP.get(lead_type)
         if collection_name:
-            lead_doc = db[collection_name].find_one({"Phone Number": {"$regex": number}})
+            lead_doc = db[collection_name].find_one({"Phone Number": {"$in": phone_variants(number)}})
             if lead_doc:
                 db["endData"].update_one(
                     {"Number": number},
@@ -3028,49 +3111,36 @@ def get_call_logs(phone):
 @app.route("/api/dashboard-stats", methods=["GET"])
 def dashboard_stats():
     try:
-        end_collection = db["endData"]
-        today_str = datetime.utcnow().strftime("%Y-%m-%d")
+        def _compute():
+            end_collection = db["endData"]
+            today_str = datetime.utcnow().strftime("%Y-%m-%d")
 
-        # PERF: projection — only pull the fields actually used below.
-        all_docs = list(end_collection.find({}, {
-            "Number": 1, "Status": 1, "Next Follow-up Timeline": 1
-        }))
+            total = end_collection.estimated_document_count()
+            followup_count = end_collection.count_documents(
+                {"Next Follow-up Timeline": {"$regex": r"\S"}})
+            done_count = end_collection.count_documents(
+                {"Status": {"$regex": r"^\s*done\s*$", "$options": "i"}})
+            pending_count = max(0, total - done_count)
 
-        followup_count = 0
-        pending_count = 0
-        done_count = 0
+            by_employee, calls_today_total = {}, 0
+            for r in call_logs_collection.aggregate([
+                {"$match": {"DateOnly": today_str}},
+                {"$group": {"_id": "$CalledBy", "c": {"$sum": 1}}}
+            ]):
+                name = r["_id"] or "Unknown"
+                by_employee[name] = by_employee.get(name, 0) + r["c"]
+                calls_today_total += r["c"]
 
-        for d in all_docs:
-            status = (d.get("Status") or "").strip().lower()
-            followup = (d.get("Next Follow-up Timeline") or "").strip()
-            if followup:
-                followup_count += 1
-            if status == "done":
-                done_count += 1
-            else:
-                pending_count += 1
+            return {
+                "success": True,
+                "followup_count": followup_count,
+                "pending_count": pending_count,
+                "done_count": done_count,
+                "calls_today_total": calls_today_total,
+                "calls_today_by_employee": by_employee
+            }
 
-        today_logs = list(call_logs_collection.find({"DateOnly": today_str}, {"CalledBy": 1}))
-        calls_today_total = len(today_logs)
-
-        by_employee = {}
-        for l in today_logs:
-            name = l.get("CalledBy", "Unknown")
-            by_employee[name] = by_employee.get(name, 0) + 1
-
-        return jsonify({
-            "success": True,
-            "followup_count": followup_count,
-            "pending_count": pending_count,
-            "done_count": done_count,
-            "calls_today_total": calls_today_total,
-            "calls_today_by_employee": by_employee
-        }), 200
-
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return jsonify({"success": False, "message": str(e)}), 500
+        return jsonify(cached_swr("dashboard_stats_basic", 15, _compute)), 200
 
 
 # =============================
@@ -3126,7 +3196,7 @@ def dashboard_followups():
     range_start, range_end = get_followup_period_range(period)
 
     _fc = _cache_store.get(f"dash_followups:{period}")
-    if _fc and request.args.get("fresh") != "1" and (time.time() - _fc[0]) < 20:
+    if _fc and request.args.get("fresh") != "1" and (time.time() - _fc[0]) < 60:
         return jsonify(_fc[1]), 200
 
     now = datetime.utcnow()
@@ -3179,7 +3249,8 @@ def dashboard_followups():
 
         end_data_map = {}
         if phones_needed:
-            for ed in end_collection.find({"Number": {"$in": list(phones_needed)}}):
+            for ed in end_collection.find({"Number": {"$in": list(phones_needed)}},
+                                          {"CallHistory": 0, "RecentLogs": 0}):
                 end_data_map[ed.get("Number")] = ed
 
         def _clean(v, default="-"):
@@ -3331,7 +3402,7 @@ def dashboard_overview():
     }
 
     _dc = _cache_store.get(f"dash_overview:{period}")
-    if _dc and request.args.get("fresh") != "1" and (time.time() - _dc[0]) < 20:
+    if _dc and request.args.get("fresh") != "1" and (time.time() - _dc[0]) < 60:
         return jsonify(_dc[1]), 200
 
     totals = {"buying": 0, "rental": 0, "selling": 0, "agent": 0, "other": 0}
@@ -3488,10 +3559,13 @@ def dashboard_overview():
             call_query["CreatedAt"] = {"$gte": start, "$lte": end}
         by_employee = {}
         calls_period_total = 0
-        for log in call_logs_collection.find(call_query, {"CalledBy": 1}):
-            calls_period_total += 1
-            name = log.get("CalledBy", "Unknown")
-            by_employee[name] = by_employee.get(name, 0) + 1
+        for r in call_logs_collection.aggregate([
+            {"$match": call_query},
+            {"$group": {"_id": "$CalledBy", "c": {"$sum": 1}}}
+        ]):
+            name = r["_id"] or "Unknown"
+            by_employee[name] = by_employee.get(name, 0) + r["c"]
+            calls_period_total += r["c"]
 
         top_locations = dict(sorted(location_counts.items(), key=lambda x: -x[1])[:5])
 
@@ -3563,11 +3637,7 @@ def _is_lost_lead(ed):
 
 @app.route("/api/dashboard-leads-by-type", methods=["GET"])
 def dashboard_leads_by_type():
-    """Powers the Dashboard KPI-card popups. Same period logic as
-    /api/dashboard-overview, but returns the actual lead list (merged with
-    endData call info) filtered by the LeadType FIELD instead of just counts.
-    type = all | buying | rental | selling | agent
-    """
+    """type = all | buying | rental | selling | agent"""
     if session.get("role") not in ("admin", "emp"):
         return jsonify({"success": False, "message": "Staff only"}), 403
 
@@ -3577,6 +3647,10 @@ def dashboard_leads_by_type():
 
     coll_names = ["Leads", "RentalLeads", "sellingLeads", "agentLeads"]
     end_collection = db["endData"]
+    _fmt = "%Y-%m-%d %H:%M:%S"
+    _lead_proj = {"WarmedByAI": 1, "LeadType": 1, "Lead Name": 1, "Name": 1, "Phone Number": 1,
+                  "Date": 1, "Location Interested In": 1, "Property Location": 1,
+                  "Property Type": 1, "Budget Range": 1, "Expected Price": 1, "AssignTo": 1}
 
     def _clean(v, default="-"):
         if v is None or v == "":
@@ -3585,29 +3659,22 @@ def dashboard_leads_by_type():
             return default
         return v
 
-    try:
-        # PERF: two-pass approach like dashboard_lost_leads — collect all
-        # candidate leads + phones first (zero endData queries), then do
-        # ONE batched $in lookup instead of a find_one() per lead.
-        candidate_leads = []  # (lead, coll_name, phone, phone_raw)
-        phones_needed = set()
+    def _compute():
+        # PERF: period filter + projection are pushed down to Mongo
+        query = {}
+        if start is not None:
+            query = {"Created At": {"$gte": start.strftime(_fmt), "$lte": end.strftime(_fmt)}}
 
+        candidate_leads, phones_needed = [], set()
         for coll_name in coll_names:
-            for lead in db[coll_name].find():
-                created_dt = parse_created_at_str(lead.get("Created At"))
-                if start is not None:
-                    if not created_dt or created_dt < start or created_dt > end:
-                        continue
-
+            for lead in db[coll_name].find(query, _lead_proj):
                 lead_type = _normalize_lead_type_field(lead.get("LeadType"))
                 if want_type != "all" and lead_type != want_type:
                     continue
-
                 phone_raw = lead.get("Phone Number", "")
                 phone = normalize_number(phone_raw)
                 if phone and not phone.startswith("91"):
                     phone = "91" + phone
-
                 candidate_leads.append((lead, coll_name, phone, phone_raw, lead_type))
                 if phone:
                     phones_needed.add(phone)
@@ -3621,7 +3688,6 @@ def dashboard_leads_by_type():
         out = []
         for lead, coll_name, phone, phone_raw, lead_type in candidate_leads:
             ed = end_data_map.get(phone, {}) if phone else {}
-
             out.append({
                 "id": str(lead["_id"]),
                 "collection": coll_name,
@@ -3644,6 +3710,13 @@ def dashboard_leads_by_type():
                 "lastCallBy": _clean(ed.get("lastCallBy")),
                 "lastCallAtFormatted": _clean(ed.get("lastCallAtFormatted")),
             })
+        return out
+
+    try:
+        ck = f"dash_by_type:{period}:{want_type}"
+        if request.args.get("fresh") == "1":
+            invalidate_cache(ck)
+        out = cached_swr(ck, 25, _compute)
     except Exception as e:
         import traceback
         traceback.print_exc()
@@ -3655,16 +3728,7 @@ def dashboard_leads_by_type():
 
 @app.route("/api/dashboard-lost-leads", methods=["GET"])
 def dashboard_lost_leads():
-    """Powers the 'Lost' KPI card popup. Same period logic as
-    /api/dashboard-overview, but returns leads whose endData Call Status is
-    one of the unreachable statuses, or whose Customer Response is
-    'Not Interested'. status=<exact status | 'Not Interested' | 'all'>
-    narrows to just that reason.
-
-    PERFORMANCE: batches the endData lookup into ONE query instead of one
-    find_one() per lead — with hundreds of leads the old per-lead lookup
-    was doing hundreds of round-trips to Mongo, which is why this was slow.
-    """
+    """Leads whose endData is 'lost'. status=<exact status | 'Not Interested' | 'all'>"""
     if session.get("role") not in ("admin", "emp"):
         return jsonify({"success": False, "message": "Staff only"}), 403
 
@@ -3674,6 +3738,10 @@ def dashboard_lost_leads():
 
     coll_names = ["Leads", "RentalLeads", "sellingLeads", "agentLeads"]
     end_collection = db["endData"]
+    _fmt = "%Y-%m-%d %H:%M:%S"
+    _lead_proj = {"WarmedByAI": 1, "LeadType": 1, "Lead Name": 1, "Name": 1, "Phone Number": 1,
+                  "Date": 1, "Location Interested In": 1, "Property Location": 1,
+                  "Property Type": 1, "Budget Range": 1, "Expected Price": 1, "AssignTo": 1}
 
     def _clean(v, default="-"):
         if v is None or v == "":
@@ -3682,36 +3750,28 @@ def dashboard_lost_leads():
             return default
         return v
 
-    try:
-        # ---- PASS 1: collect period-matching leads + their normalized phones,
-        # with ZERO Mongo calls to endData yet ----
-        candidate_leads = []   # list of (lead_doc, coll_name, phone)
-        phones_needed = set()
+    def _compute():
+        query = {}
+        if start is not None:
+            query = {"Created At": {"$gte": start.strftime(_fmt), "$lte": end.strftime(_fmt)}}
 
+        candidate_leads, phones_needed = [], set()
         for coll_name in coll_names:
-            for lead in db[coll_name].find():
-                created_dt = parse_created_at_str(lead.get("Created At"))
-                if start is not None:
-                    if not created_dt or created_dt < start or created_dt > end:
-                        continue
-
+            for lead in db[coll_name].find(query, _lead_proj):
                 phone_raw = lead.get("Phone Number", "")
                 phone = normalize_number(phone_raw)
                 if phone and not phone.startswith("91"):
                     phone = "91" + phone
-
                 candidate_leads.append((lead, coll_name, phone, phone_raw))
                 if phone:
                     phones_needed.add(phone)
 
-        # ---- PASS 2: ONE batched query for every endData doc we might need ----
         end_data_map = {}
         if phones_needed:
             for ed in end_collection.find({"Number": {"$in": list(phones_needed)}},
                                           {"CallHistory": 0, "RecentLogs": 0}):
                 end_data_map[ed.get("Number")] = ed
 
-        # ---- PASS 3: filter + build output using the in-memory map ----
         out = []
         for lead, coll_name, phone, phone_raw in candidate_leads:
             ed = end_data_map.get(phone)
@@ -3728,13 +3788,11 @@ def dashboard_lost_leads():
                 if call_status != want_status:
                     continue
 
-            lead_type = _normalize_lead_type_field(lead.get("LeadType"))
-
             out.append({
                 "id": str(lead["_id"]),
                 "collection": coll_name,
                 "warmedByAI": bool(lead.get("WarmedByAI")),
-                "leadType": lead_type,
+                "leadType": _normalize_lead_type_field(lead.get("LeadType")),
                 "name": _clean(lead.get("Lead Name") or lead.get("Name"), "Unknown"),
                 "phone": phone or _clean(phone_raw, ""),
                 "date": _clean(lead.get("Date")),
@@ -3749,6 +3807,13 @@ def dashboard_lost_leads():
                 "nextCallDate": _clean(ed.get("Next Call Date")),
                 "callAttempts": ed.get("Call_attempt") if isinstance(ed.get("Call_attempt"), int) else 0,
             })
+        return out
+
+    try:
+        ck = f"dash_lost:{period}:{want_status}"
+        if request.args.get("fresh") == "1":
+            invalidate_cache(ck)
+        out = cached_swr(ck, 25, _compute)
     except Exception as e:
         import traceback
         traceback.print_exc()
@@ -4768,7 +4833,7 @@ def get_projects():
         if kind_filter:
             query["kind"] = kind_filter
 
-        projects = list(projects_collection.find(query).sort("createdAt", -1))
+        projects = list(projects_collection.find(query, {"embedding": 0}).sort("createdAt", -1))
 
         return jsonify({
             "success": True,
@@ -5274,9 +5339,12 @@ def inventory_dashboard_stats():
         today_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
         closed_stages = {"Sold", "Rented", "Closed", "Cancelled"}
 
-        all_projects = list(projects_collection.find())
-        all_reqs = list(requirements_collection.find())
-        all_partners = list(db["teamAssign"].find({"roll": "partner"}))
+        all_projects = list(projects_collection.find(
+            {}, {"createdAt": 1, "status": 1, "stage": 1, "ownerNumber": 1}))
+        all_reqs = list(requirements_collection.find(
+            {}, {"createdAt": 1, "status": 1, "submittedByNumber": 1}))
+        all_partners = list(db["teamAssign"].find(
+            {"roll": "partner"}, {"Employee number": 1, "Employee name": 1}))
 
         today_inventory = sum(1 for p in all_projects if p.get("createdAt") and p["createdAt"] >= today_start)
         today_requirements = sum(1 for r in all_reqs if r.get("createdAt") and r["createdAt"] >= today_start)
@@ -5290,11 +5358,17 @@ def inventory_dashboard_stats():
         inventory_closed = sum(1 for p in all_projects if p.get("stage") in closed_stages)
         requirements_closed = sum(1 for r in all_reqs if r.get("status") in ("closed", "matched"))
 
+        inv_by_owner, req_by_owner = {}, {}
+        for x in all_projects:
+            inv_by_owner.setdefault(x.get("ownerNumber"), []).append(x)
+        for x in all_reqs:
+            req_by_owner.setdefault(x.get("submittedByNumber"), []).append(x)
+
         perf = []
         for p in all_partners:
             num = p.get("Employee number")
-            p_inv = [x for x in all_projects if x.get("ownerNumber") == num]
-            p_req = [x for x in all_reqs if x.get("submittedByNumber") == num]
+            p_inv = inv_by_owner.get(num, [])
+            p_req = req_by_owner.get(num, [])
             approved = sum(1 for x in p_inv if x.get("status") == "approved" or x.get("stage") in closed_stages)
             deals = sum(1 for x in p_inv if x.get("stage") in ("Sold", "Rented"))
             conv = round(deals * 100 / len(p_inv)) if p_inv else 0
@@ -7105,7 +7179,11 @@ def team_status_overview():
         total_calls = 0
         latest_by_number = {}
  
-        for log in call_logs_collection.find(call_query).sort("CreatedAt", 1):
+        for log in call_logs_collection.find(call_query, {
+            "Number": 1, "Name": 1, "LeadType": 1, "CallStatus": 1, "CustomerResponse": 1,
+            "InterestLevel": 1, "CallerRemarks": 1, "FollowupTimeline": 1, "NextCallDate": 1,
+            "CallDateTimeFormatted": 1, "CallAttemptOnly": 1, "CreatedAt": 1
+        }).sort("CreatedAt", 1):
             total_calls += 1
             if log.get("CallAttemptOnly"):
                 continue
@@ -10035,7 +10113,7 @@ def inbox_leads():
                     "Phone Number": 1, "Lead Name": 1, "Lastusermgs": 1,
                     "lastUserMsgAt": 1, "lastUserMsgAtUTC": 1, "AIreply": 1, "LeadType": 1
                 }
-            )
+            ).sort("lastUserMsgAtUTC", -1).limit(300)
             for d in cursor:
                 sort_key = d.get("lastUserMsgAtUTC")
                 sort_key = sort_key.isoformat() if isinstance(sort_key, datetime) else (d.get("lastUserMsgAt") or "")
@@ -10154,10 +10232,12 @@ def find_lead_by_phone_number(raw_number):
     if len(last10) < 10:
         return None
  
-    safe = re.escape(last10)
+    variants = phone_variants(last10)
+    if not variants:
+        return None
     for coll_name in LEAD_FLAG_COLLECTIONS:
         try:
-            lead = db[coll_name].find_one({"Phone Number": {"$regex": safe}})
+            lead = db[coll_name].find_one({"Phone Number": {"$in": variants}})
         except Exception:
             lead = None
         if lead:
@@ -16155,6 +16235,29 @@ def start_site_visit_reminders():
 
 
 start_site_visit_reminders()
+
+# ---------------------------------------------------------------------
+# PERF: one-time DateObj backfill + keep lead-list caches warm, so users
+# never wait for a cold cache.
+# ---------------------------------------------------------------------
+def _perf_warmup_loop():
+    time.sleep(5)
+    for c in LEAD_COLLECTIONS_ALL:
+        try:
+            print(f"[perf] DateObj backfill {c}: {backfill_date_obj(c)}")
+        except Exception as e:
+            print(f"[perf] backfill failed for {c}: {e}")
+    while True:
+        for c in LEAD_COLLECTIONS_ALL:
+            try:
+                _leads_json_bytes(c)
+            except Exception as e:
+                print(f"[perf] warm failed for {c}: {e}")
+        time.sleep(45)
+
+
+if os.environ.get("WERKZEUG_RUN_MAIN") == "true" or not app.debug:
+    threading.Thread(target=_perf_warmup_loop, daemon=True, name="perf-warmup").start()
 
 import followup90
 followup90.register(globals())   # 90-day follow-up engine (routes + scheduler)
