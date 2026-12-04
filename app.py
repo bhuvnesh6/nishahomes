@@ -350,6 +350,24 @@ def log_activity(activity_type, source_platform, caller_number=None, caller_name
     except Exception as e:
         print(f"[activity] log_activity failed ({activity_type}): {e}")
 
+def track_user_action(activity_type, source_platform, detail="", extra=None, **kw):
+    """Logs an action for the CURRENTLY LOGGED-IN user (admin / emp / partner).
+    Never raises. kw = customer_name, mobile, lead_id, property_id, property_name, status ..."""
+    try:
+        ex = dict(extra or {})
+        if detail:
+            ex["detail"] = detail
+        ex["role"] = session.get("role")
+        log_activity(
+            activity_type, source_platform,
+            caller_number=session.get("employee_number"),
+            caller_name=session.get("employee_name") or "Unknown",
+            extra=ex, **kw
+        )
+    except Exception as e:
+        print(f"[activity] track_user_action failed ({activity_type}): {e}")
+
+
 def get_collection_data(collection_name, projection=None):
     """PERF: optional projection param — pass only the fields you need to
     cut document transfer size for endpoints that don't need full docs."""
@@ -2487,6 +2505,10 @@ def assign_lead():
         if result.matched_count == 0:
             return jsonify({"success": False, "message": "Lead not found"}), 404
 
+        track_user_action("LEAD_ASSIGN", "Nisha Homes CRM",
+                          detail=f"Assigned to {employee.get('Employee name')}",
+                          lead_id=lead_id, status="assigned")
+
         # NEW: notify the employee via WhatsApp (Wirebase) that a lead landed on them
         lead_doc_for_notify = db[collection_name].find_one({"_id": obj_id}, {"Lead Name": 1, "Name": 1, "Phone Number": 1})
         notify_employee_lead_assigned(
@@ -2605,6 +2627,11 @@ def update_lead_by_id():
             return jsonify({"error": "Lead not found"}), 404
 
         updated = db[collection_name].find_one({"_id": ObjectId(lead_id)})
+        track_user_action("LEAD_UPDATE", "Nisha Homes CRM",
+                          detail="Edited: " + ", ".join(set_fields.keys()),
+                          customer_name=(updated or {}).get("Lead Name") or (updated or {}).get("Name"),
+                          mobile=(updated or {}).get("Phone Number"),
+                          lead_id=str(lead_id), status="updated")
         return jsonify({"success": True, "data": serialize_doc(updated)})
 
     except Exception as e:
@@ -2665,6 +2692,10 @@ def bulk_assign_leads():
                 "$push": {"AssignmentHistory": history_entry}
             }
         )
+
+        track_user_action("LEAD_ASSIGN", "Nisha Homes CRM",
+                          detail=f"Bulk assigned {result.modified_count} lead(s) to {employee.get('Employee name')}",
+                          status="assigned")
 
         # NEW: single WhatsApp ping summarizing the bulk assignment
         notify_employee_lead_assigned(
@@ -4887,6 +4918,10 @@ def update_project_stage(project_id):
             "$push": {"history": history_entry}
         }
     )
+    track_user_action("STAGE_UPDATE", "Nisha Homes Portal",
+                      detail=f"Stage → {stage}" + (f" ({data.get('remark')})" if data.get("remark") else ""),
+                      property_id=str(project_id), property_name=project.get("name", ""),
+                      status="updated")
 
     updated = projects_collection.find_one({"_id": ObjectId(project_id)})
     return jsonify({"status": "success", "data": serialize_doc(updated)}), 200
@@ -4980,6 +5015,11 @@ def add_requirement():
     }
 
     result = requirements_collection.insert_one(doc)
+    track_user_action("REQUIREMENT", "Requirements Desk",
+                      detail=f"Requirement added: {doc.get('reqType')} · {doc.get('propertyType')} · {location}",
+                      lead_id=str(result.inserted_id), property_name=location,
+                      customer_name=doc.get("clientName"), mobile=doc.get("clientMobile"),
+                      status="new")
     return jsonify({"success": True, "id": str(result.inserted_id)}), 201
 
 
@@ -5009,6 +5049,10 @@ def update_requirement_status(req_id):
             }}
         }
     )
+    track_user_action("REQUIREMENT", "Requirements Desk",
+                      detail=f"Status → {REQ_STATUS_LABELS.get(status, status)}",
+                      lead_id=str(req_id), property_name=req_doc.get("location", ""),
+                      status="updated")
     return jsonify({"success": True}), 200
 
 
@@ -5045,6 +5089,10 @@ def broadcast_requirement(req_id):
             }}
         }
     )
+    track_user_action("REQUIREMENT", "Requirements Desk",
+                      detail="Requirement broadcasted to " + ("all partners" if to == "all" else "selected partners"),
+                      lead_id=str(req_id), property_name=req_doc.get("location", ""),
+                      status="broadcasted")
     return jsonify({"success": True}), 200
 
 
@@ -5084,6 +5132,10 @@ def respond_requirement(req_id):
             }}
         }
     )
+    track_user_action("REQUIREMENT", "Requirements Desk",
+                      detail=f"Partner response: {resp['type']}",
+                      lead_id=str(req_id), property_name=req_doc.get("location", ""),
+                      status="responded")
     return jsonify({"success": True}), 200
 
 
@@ -5530,6 +5582,10 @@ def upload_project():
         result = projects_collection.insert_one(project_data)
         invalidate_cache("inventory_dashboard_stats")
 
+        track_user_action("NISHA_HOMES_LISTING", "Nisha Homes Portal",
+                          detail="Listing uploaded", property_id=str(result.inserted_id),
+                          property_name=name, status="new")
+
         return jsonify({
             "status": "success",
             "message": "Project uploaded successfully",
@@ -5806,6 +5862,12 @@ def update_project(project_id):
         merged_preview = {**project, **update_fields}
         update_fields["embedding"] = get_embedding(build_inventory_embedding_text(merged_preview))
         projects_collection.update_one({"_id": ObjectId(project_id)}, {"$set": update_fields})
+        track_user_action("LISTING_EDIT", "Nisha Homes Portal",
+                          detail="Edited: " + ", ".join(k for k in update_fields if k not in ("embedding", "lastUpdatedAt")),
+                          property_id=str(project_id),
+                          property_name=merged_preview.get("name") or project.get("name", ""),
+                          status="updated",
+                          extra={"kind": project.get("kind") or "inventory"})
         invalidate_cache("inventory_dashboard_stats")
 
         updated = projects_collection.find_one({"_id": ObjectId(project_id)})
@@ -5845,6 +5907,10 @@ def delete_project(project_id):
 
         projects_collection.delete_one({"_id": ObjectId(project_id)})
         invalidate_cache("inventory_dashboard_stats")
+        track_user_action("LISTING_DELETE", "Nisha Homes Portal",
+                          detail=f"Deleted {project.get('kind') or 'inventory'}: {project.get('name', '')}",
+                          property_id=str(project_id), property_name=project.get("name", ""),
+                          status="deleted")
         return jsonify({"status": "success", "message": "Project deleted"}), 200
 
     except Exception as e:
@@ -5874,6 +5940,10 @@ def approve_project(project_id):
                 "reviewedAt": datetime.utcnow()
             }}
         )
+        track_user_action("LISTING_APPROVAL", "Nisha Homes Portal",
+                          detail=f"{'Approved' if action == 'approve' else 'Sent back'} listing of {project.get('ownerName') or 'owner'}",
+                          property_id=str(project_id), property_name=project.get("name", ""),
+                          status=new_status)
         invalidate_cache("inventory_dashboard_stats")
 
         updated = projects_collection.find_one({"_id": ObjectId(project_id)})
@@ -10494,8 +10564,9 @@ def team_webhook_receiver(token):
                 wh.get("employeeName") if direction == "out" else None
             ) or number
 
+            is_new_msg = True
             try:
-                team_webhook_messages_collection.update_one(
+                _store_res = team_webhook_messages_collection.update_one(
                     {"token": token, "messageId": message_id},
                     {"$setOnInsert": {
                         "token": token,
@@ -10520,6 +10591,8 @@ def team_webhook_receiver(token):
                 )
             except Exception as msg_err:
                 print(f"[team-webhook] failed to store message for token={token}: {msg_err}")
+            else:
+                is_new_msg = _store_res.upserted_id is not None
 
             # NEW: team chat changed -> re-summarise + re-score this lead (45s delay groups bursts)
             if lead_match:
@@ -10544,7 +10617,7 @@ def team_webhook_receiver(token):
                     except Exception as optout_err:
                         print(f"[team-webhook] soft opt-out failed for {number}: {optout_err}")
 
-            if direction == "out":
+            if direction == "out" and is_new_msg:
                 emp_doc = db["teamAssign"].find_one({"Employee number": wh.get("employeeNumber")})
                 log_activity(
                     activity_type="WHATSAPP",
@@ -11716,7 +11789,14 @@ def get_assigned_leads_for_employee(number):
 ACTIVITY_TYPES = [
     "CALLING", "WHATSAPP", "SQUARE_YARDS_LISTING",
     "NISHA_HOMES_LISTING", "SQUARE_YARDS_LEAD_CLAIM", "CRM", "SITE_VISIT"
+]   # these 7 = the columns of the 3 PM / 10 PM report image (UI unchanged)
+
+# Tracker-only types (shown on the Activity Tracker page, NOT in the report image)
+TRACKER_EXTRA_TYPES = [
+    "LISTING_EDIT", "LISTING_DELETE", "LISTING_APPROVAL", "STAGE_UPDATE",
+    "REQUIREMENT", "LEAD_UPDATE", "LEAD_ASSIGN", "SITE_VISIT_SCHEDULE"
 ]
+ALL_TRACKER_TYPES = ACTIVITY_TYPES + TRACKER_EXTRA_TYPES
 
 # Weekly site-visit target (Monday to Saturday, IST)
 WEEKLY_VISIT_TARGET = 5
@@ -11753,19 +11833,50 @@ def get_weekly_visit_stats(emp_number, emp_name):
 
 
 def get_activity_period_range(period):
+    """Day / week / month windows are IST based (same as the 3 PM / 10 PM reports).
+    Returns naive-UTC (start, end) or (None, None) for lifetime."""
     now = datetime.utcnow()
+    off = timedelta(hours=5, minutes=30)
+    ist_midnight = (now + off).replace(hour=0, minute=0, second=0, microsecond=0)
     if period == "today":
-        return datetime(now.year, now.month, now.day), now
+        return ist_midnight - off, now
     if period == "this_week":
-        start = now - timedelta(days=now.weekday())
-        return datetime(start.year, start.month, start.day), now
+        return ist_midnight - timedelta(days=ist_midnight.weekday()) - off, now
+    month_start_ist = ist_midnight.replace(day=1)
     if period == "this_month":
-        return datetime(now.year, now.month, 1), now
+        return month_start_ist - off, now
     if period == "last_month":
-        first = datetime(now.year, now.month, 1)
-        last_month_end = first - timedelta(seconds=1)
-        return datetime(last_month_end.year, last_month_end.month, 1), last_month_end
-    return None, None  # "lifetime"
+        prev_end_ist = month_start_ist - timedelta(seconds=1)
+        prev_start_ist = prev_end_ist.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        return prev_start_ist - off, prev_end_ist - off
+    return None, None  # lifetime
+
+
+def get_wa_message_stats(emp_number, start, end):
+    """Wirebase DM stats: received / sent / how many different customers (1-to-1 chats only).
+    emp_number None = all team members."""
+    q = {"isGroup": {"$ne": True}}
+    if emp_number is not None:
+        q["employeeNumber"] = emp_number
+    if start is not None:
+        q["timestamp"] = {"$gte": start, "$lte": end}
+    incoming = outgoing = 0
+    contacts = set()
+    try:
+        for r in team_webhook_messages_collection.aggregate([
+            {"$match": q},
+            {"$group": {"_id": {"n": "$number", "d": {"$ifNull": ["$direction", "in"]}},
+                        "c": {"$sum": 1}}}
+        ], allowDiskUse=True):
+            k = r["_id"]
+            contacts.add(k["n"])
+            if k["d"] == "out":
+                outgoing += r["c"]
+            else:
+                incoming += r["c"]
+    except Exception as e:
+        print(f"[activity] wa stats failed: {e}")
+    return {"incoming": incoming, "outgoing": outgoing, "contacts": len(contacts)}
 
 
 @app.route("/activity-tracker")
@@ -11785,11 +11896,12 @@ def activity_callers():
     if session.get("role") not in ("admin", "emp"):
         return jsonify({"success": False, "message": "Staff only"}), 403
     members = list(db["teamAssign"].find(
-        {"roll": {"$in": ["admin", "emp"]}},
-        {"Employee name": 1, "Employee number": 1}
+        {"roll": {"$in": ["admin", "emp", "partner"]}},
+        {"Employee name": 1, "Employee number": 1, "roll": 1}
     ).sort("Employee name", 1))
     return jsonify({"success": True, "data": [
-        {"name": m.get("Employee name", "Unknown"), "number": m.get("Employee number")}
+        {"name": m.get("Employee name", "Unknown"), "number": m.get("Employee number"),
+         "role": (m.get("roll") or "").strip().lower()}
         for m in members if m.get("Employee number") is not None
     ]}), 200
 
@@ -11848,9 +11960,9 @@ def activity_summary():
 
     try:
         summary = {t: {"count": 0, "totalDuration": 0, "connected": 0, "notConnected": 0,
-                        "newCount": 0, "duplicateCount": 0} for t in ACTIVITY_TYPES}
+                       "newCount": 0, "duplicateCount": 0} for t in ALL_TRACKER_TYPES}
 
-        # ---- non-calling activities: from activityLog ----
+        # ---- everything except CALLING: from activityLog ----
         pipeline = [
             {"$match": _other_activity_query(start, end, emp_number, emp_name)},
             {"$group": {
@@ -11875,7 +11987,7 @@ def activity_summary():
                     "duplicateCount": r.get("duplicateCount", 0),
                 }
 
-        # ---- CALLING: from callLogs (same source/matching as Team Status) ----
+        # ---- CALLING: from callLogs (same source as Team Status). Every Call-button click is a row ----
         call_pipeline = [
             {"$match": _calling_query(start, end, emp_number, emp_name)},
             {"$group": {
@@ -11895,9 +12007,13 @@ def activity_summary():
                 "totalDuration": 0,
                 "connected": max(0, c["total"] - c["attemptOnly"] - c["lost"]),
                 "notConnected": c["lost"],
+                "attempted": c["attemptOnly"],      # raw Call-button clicks
                 "newCount": 0,
                 "duplicateCount": 0,
             }
+
+        # ---- WhatsApp via Wirebase: received / sent / customers talked to ----
+        summary["WHATSAPP"].update(get_wa_message_stats(emp_number, start, end))
 
         summary["SITE_VISIT"].update(get_weekly_visit_stats(emp_number, emp_name))
         return jsonify({"success": True, "period": period, "data": summary}), 200
@@ -12464,6 +12580,7 @@ def compute_activity_summary(emp_number, emp_name, start, end):
         summary["CALLING"]["connected"] = max(0, c["total"] - c["attemptOnly"] - c["lost"])
 
     summary["SITE_VISIT"].update(get_weekly_visit_stats(emp_number, emp_name))
+    summary["WHATSAPP"].update(get_wa_message_stats(emp_number, start, end))
     return summary
 
 
@@ -12558,6 +12675,7 @@ def build_team_report_rows(emp_numbers, start, end):
         rows.append({
             "number": num,
             "name": name,
+            "wa": summary.get("WHATSAPP", {}),
             "vals": vals,
             "score": int(round(sum(parts) / len(parts) * 100)) if parts else 0,
             "total": sum(summary.get(t, {}).get("count", 0) for t in ACTIVITY_TYPES),
@@ -12757,6 +12875,9 @@ def build_activity_report_caption(shared, emp_number, slot_title):
     me = next((r for r in rows if r["number"] == emp_number), None)
     if me:
         lines.append(f"👤 You: rank #{me['rank']} of {len(rows)} | score {me['score']}%")
+        wa = me.get("wa") or {}
+        if wa.get("incoming") or wa.get("outgoing"):
+            lines.append(f"💬 WhatsApp today: ↓{wa.get('incoming', 0)} received · ↑{wa.get('outgoing', 0)} sent · {wa.get('contacts', 0)} customers")
         idle = [ACTIVITY_REPORT_LABELS[t] for t in ACTIVITY_TYPES if me["vals"][t]["count"] == 0]
         if idle:
             lines.append("⚠️ No activity yet: " + ", ".join(idle))
@@ -12824,7 +12945,7 @@ def deliver_activity_report(emp_number, slot_key, slot_title, log_id, shared=Non
         emp_name = member.get("Employee name") or "Unknown"
 
         if shared is None:
-            selected = list(get_round_robin_config().get("employees") or [])
+            selected = get_activity_report_recipients()
             if emp_number not in selected:
                 selected.append(emp_number)
             shared = prepare_shared_activity_report(slot_title, selected)
@@ -12864,21 +12985,71 @@ def deliver_activity_report(emp_number, slot_key, slot_title, log_id, shared=Non
     return False
 
 
+def get_wa_connected_numbers():
+    """Employee numbers whose WhatsApp is connected to Wirebase RIGHT NOW
+    (live check against Wirebase, falls back to the stored status if Wirebase is unreachable)."""
+    out = []
+    try:
+        whs = list(team_webhooks_collection.find(
+            {"instanceId": {"$exists": True, "$nin": [None, ""]}},
+            {"employeeNumber": 1, "instanceId": 1, "waStatus": 1}
+        ))
+        if not whs:
+            return []
+
+        live = {}
+        ok, d, _ = wb_dev("GET", "/instances")
+        if ok:
+            for it in _wb_list(d, "instances"):
+                iid = str(it.get("id") or it.get("_id") or it.get("instanceId") or "")
+                if iid:
+                    live[iid] = it
+
+        active = {m["Employee number"] for m in db["teamAssign"].find(
+            {"Employee number": {"$in": [w["employeeNumber"] for w in whs]},
+             "roll": {"$in": ["admin", "emp"]}, "Active": {"$ne": False}},
+            {"Employee number": 1}
+        )}
+
+        for w in whs:
+            num = w["employeeNumber"]
+            if num not in active or num in out:
+                continue
+            it = live.get(w["instanceId"])
+            connected = _wb_is_connected(it) if it is not None else (w.get("waStatus") == "connected")
+            if connected:
+                out.append(num)
+    except Exception as e:
+        print(f"[activity-report] wa connected lookup failed: {e}")
+    return out
+
+
+def get_activity_report_recipients():
+    """Round Robin members + everyone with WhatsApp connected to Wirebase (no duplicates)."""
+    nums = list(get_round_robin_config().get("employees") or [])
+    for n in get_wa_connected_numbers():
+        if n not in nums:
+            nums.append(n)
+    return nums
+
+
 def run_activity_report_slot(slot_key, slot_title, manual=False):
     """Builds ONE comparison image and sends it to everyone CURRENTLY selected in Round Robin."""
     date_ist = get_ist_now().strftime("%Y-%m-%d")
-    selected = list(get_round_robin_config().get("employees") or [])
+    rr_selected = list(get_round_robin_config().get("employees") or [])
+    wa_connected = get_wa_connected_numbers()      # everyone connected to Wirebase right now
+    selected = rr_selected + [n for n in wa_connected if n not in rr_selected]
     if not selected:
-        print(f"[activity-report] {slot_key}: nobody selected in Round Robin - nothing to send")
+        print(f"[activity-report] {slot_key}: nobody in Round Robin / connected to Wirebase - nothing to send")
         return
 
     shared = None          # built lazily, only AFTER we win a claim (scheduler loops every 30s)
     all_ok = True
 
     for emp in selected:
-        # Re-check selection right before each send, so an un-select takes effect immediately
+        # Re-check right before each send: still in Round Robin OR still WhatsApp-connected
         current = get_round_robin_config().get("employees") or []
-        if emp not in current:
+        if emp not in current and emp not in wa_connected:
             continue
 
         member = db["teamAssign"].find_one({"Employee number": emp}, {"Active": 1})
@@ -12902,7 +13073,8 @@ def run_activity_report_slot(slot_key, slot_title, manual=False):
         # First successful claim -> build the single shared comparison image
         if shared is None:
             try:
-                current_selected = get_round_robin_config().get("employees") or selected
+                current_rr = get_round_robin_config().get("employees") or []
+                current_selected = [n for n in selected if n in current_rr or n in wa_connected]
                 shared = prepare_shared_activity_report(slot_title, current_selected)
             except Exception as build_err:
                 import traceback
@@ -15939,6 +16111,12 @@ def site_visit_mark():
             print(f"[site-visit] side-effect update failed: {side_err}")
 
         invalidate_cache("followup_stats")
+        _vd, _vt, _, _ = _sv_fmt_parts(visit_utc)
+        track_user_action("SITE_VISIT_SCHEDULE", "Site Visit",
+                          detail=f"{'Rescheduled' if rescheduled else 'Scheduled'} for {_vd}, {_vt}",
+                          customer_name=name, mobile=phone91, lead_id=str(oid),
+                          property_name=fields["propertyName"],
+                          status="rescheduled" if rescheduled else "scheduled")
         return jsonify({"success": True, "rescheduled": rescheduled}), 200
 
     except Exception as e:

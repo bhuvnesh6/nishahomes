@@ -2855,6 +2855,9 @@ function logCallClick(phone, name, leadType){
   try{
     const cleanNum = String(phone).replace(/[^0-9]/g,'');
     if(!cleanNum) return;
+    const _k = cleanNum.slice(-10), _now = Date.now();
+    if(window._recentCallLogs && window._recentCallLogs[_k] && (_now - window._recentCallLogs[_k]) < 4000) return; // same click already logged
+    (window._recentCallLogs = window._recentCallLogs || {})[_k] = _now;
     const payload = { number: cleanNum, name: name||'', leadType: leadType||'' };
 
     if(!navigator.onLine){
@@ -2870,6 +2873,17 @@ function logCallClick(phone, name, leadType){
 }
 
 window.addEventListener('online', flushCallQueue);
+
+// Track EVERY tap on a phone link (table phone text, mobile card phone, popups, site visits...).
+// Buttons that already call logCallClick() run first (richer data); this only fills the gaps.
+document.addEventListener('click', function(e){
+  const a = e.target.closest && e.target.closest('a[href^="tel:"]');
+  if(!a) return;
+  const num = (a.getAttribute('href') || '').replace(/^tel:/i, '');
+  const holder = a.closest('tr,.lead-card,.owner-card,.sv-card');
+  const nm = holder ? ((holder.querySelector('.td-name,.lc-name') || {}).textContent || '').trim() : '';
+  logCallClick(num, nm, '');
+});
 // Belt-and-braces: some mobile webviews don't reliably fire 'online',
 // so also retry on a timer.
 setInterval(flushCallQueue, 30000);

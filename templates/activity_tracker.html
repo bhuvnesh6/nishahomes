@@ -175,9 +175,11 @@ function toast(m){const t=$('#toast');t.textContent=m;t.classList.add('show');cl
 function fmtDur(sec){if(!sec)return '-';const m=Math.round(sec/60);return m+'m';}
 
 const TYPE_LABELS={
-  ALL:'All', CALLING:'Calling', WHATSAPP:'WhatsApp', SQUARE_YARDS_LISTING:'SY Listing',
-  NISHA_HOMES_LISTING:'Portal Listing', SQUARE_YARDS_LEAD_CLAIM:'SY Lead Claim', CRM:'CRM Lead Added',
-  SITE_VISIT:'Site Visits'
+  ALL:'All', CALLING:'Calling', WHATSAPP:'WhatsApp', NISHA_HOMES_LISTING:'Inventory/Project Added',
+  LISTING_EDIT:'Listing Edited', LISTING_DELETE:'Listing Deleted', LISTING_APPROVAL:'Listing Approval',
+  STAGE_UPDATE:'Stage Update', REQUIREMENT:'Requirements', LEAD_UPDATE:'Lead Edited', LEAD_ASSIGN:'Lead Assigned',
+  SQUARE_YARDS_LISTING:'SY Listing', SQUARE_YARDS_LEAD_CLAIM:'SY Lead Claim', CRM:'CRM Lead Added',
+  SITE_VISIT:'Site Visits', SITE_VISIT_SCHEDULE:'Visit Scheduled'
 };
 let currentType='ALL';
 
@@ -185,7 +187,7 @@ async function loadCallers(){
   const r=await fetch('/api/activity/callers');const j=await r.json();
   if(j.success){
     const sel=$('#callerSelect');
-    j.data.forEach(c=>{const o=document.createElement('option');o.value=c.number;o.textContent=c.name;sel.appendChild(o);});
+    j.data.forEach(c=>{const o=document.createElement('option');o.value=c.number;o.textContent=c.name+(c.role==='partner'?' (partner)':'');sel.appendChild(o);});
   }
 }
 
@@ -201,21 +203,31 @@ async function loadSummary(){
   const r=await fetch('/api/activity/summary?'+q.toString());const j=await r.json();
   if(!j.success){toast(j.message||'Failed to load');return;}
   const d=j.data;
+  const g=k=>d[k]||{count:0,newCount:0,duplicateCount:0,connected:0,notConnected:0};
+  const w=g('WHATSAPP');
   const cards=[
-    ['CALLING','☎️ Calling',`${d.CALLING.connected} connected · ${d.CALLING.notConnected} not connected`],
-    ['WHATSAPP','💬 WhatsApp',`messages sent`],
-    ['NISHA_HOMES_LISTING','🏠 Portal Listing',`${d.NISHA_HOMES_LISTING.newCount} new`],
-    ['SQUARE_YARDS_LISTING','🏢 Square Yards Listing',`${d.SQUARE_YARDS_LISTING.newCount} new`],
-    ['SQUARE_YARDS_LEAD_CLAIM','🎯 SY Lead Claim',`claimed`],
-    ['CRM','📝 CRM Leads Added',`${d.CRM.newCount} new · ${d.CRM.duplicateCount} duplicate`],
-    ['SITE_VISIT','🚶 Site Visits',
-      `This week: <b>${d.SITE_VISIT.weekCount||0}/${d.SITE_VISIT.weekTarget||5}</b> · ${d.SITE_VISIT.weekRemaining||0} to go · ${d.SITE_VISIT.daysLeft||0} day(s) left`],
+    ['CALLING','☎️ Calling',`${g('CALLING').connected} connected · ${g('CALLING').notConnected} not connected · ${g('CALLING').attempted||0} button clicks`],
+    ['WHATSAPP','💬 WhatsApp (CRM log)',`Wirebase DMs: ↓ <b>${w.incoming||0}</b> received · ↑ <b>${w.outgoing||0}</b> sent · <b>${w.contacts||0}</b> customers`],
+    ['NISHA_HOMES_LISTING','🏠 Inventory / Project Added',`${g('NISHA_HOMES_LISTING').newCount} new`],
+    ['LISTING_EDIT','✏️ Inventory / Project Edited','updates made'],
+    ['LISTING_DELETE','🗑 Listings Deleted','deleted'],
+    ['LISTING_APPROVAL','✅ Listing Approvals','approved / sent back'],
+    ['STAGE_UPDATE','📈 Stage Updates','deal pipeline moves'],
+    ['REQUIREMENT','📌 Requirements','added / responded / broadcast'],
+    ['LEAD_UPDATE','🧾 Lead Edits','lead details changed'],
+    ['LEAD_ASSIGN','👥 Lead Assignments','assigned to team'],
+    ['CRM','📝 CRM Leads Added',`${g('CRM').newCount} new · ${g('CRM').duplicateCount} duplicate`],
+    ['SITE_VISIT_SCHEDULE','🗓 Visits Scheduled','scheduled / rescheduled'],
+    ['SITE_VISIT','🚶 Site Visits (done)',
+      `This week: <b>${g('SITE_VISIT').weekCount||0}/${g('SITE_VISIT').weekTarget||5}</b> · ${g('SITE_VISIT').weekRemaining||0} to go · ${g('SITE_VISIT').daysLeft||0} day(s) left`],
+    ['SQUARE_YARDS_LISTING','🏢 Square Yards Listing',`${g('SQUARE_YARDS_LISTING').newCount} new`],
+    ['SQUARE_YARDS_LEAD_CLAIM','🎯 SY Lead Claim','claimed'],
   ];
   $('#statGrid').innerHTML=cards.map(([key,label,sub])=>`
     <div class="stat-card" onclick="filterByType('${key}')">
       <h3>${label}</h3>
-      <div class="n">${d[key].count}</div>
-      <div class="sub2"><span>${sub}</span>${d[key].totalDuration?`<span><b>${fmtDur(d[key].totalDuration)}</b> tracked</span>`:''}</div>
+      <div class="n">${g(key).count}</div>
+      <div class="sub2"><span>${sub}</span>${g(key).totalDuration?`<span><b>${fmtDur(g(key).totalDuration)}</b> tracked</span>`:''}</div>
     </div>
   `).join('');
 }
@@ -236,7 +248,9 @@ async function loadList(){
   box.innerHTML=j.data.map(a=>`
     <div class="list-item">
       <div class="list-top"><b>${esc(TYPE_LABELS[a.activityType]||a.activityType)}</b><span class="mini">${esc(a.startTime)}</span></div>
-      <div class="mini">${esc(a.callerName||'-')} · ${esc(a.customerName||a.propertyName||a.mobile||'-')} ${a.status?'· '+esc(a.status):''}</div>
+      <div class="mini">${esc(a.callerName||'-')}${a.extra&&a.extra.role==='partner'?' (partner)':''} · ${esc(a.customerName||a.propertyName||a.mobile||'-')} ${a.status?'· '+esc(a.status):''}</div>
+      ${a.extra&&a.extra.detail?`<div class="mini">📝 ${esc(a.extra.detail)}</div>`:''}
+      ${a.activityType==='NISHA_HOMES_LISTING'||a.activityType.startsWith('LISTING_')?`<div class="mini">🏠 ${esc(a.propertyName||'-')}</div>`:''}
       ${a.activityType==='SITE_VISIT'?`<div class="mini">👤 Visitor: <b>${esc(a.customerName||'-')}</b> · 📞 ${esc(a.mobile||'-')} ${a.propertyName?'· 🏠 '+esc(a.propertyName):''}</div>`:''}
     </div>
   `).join('');
