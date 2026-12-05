@@ -3223,19 +3223,58 @@ def get_followup_period_range(period):
 
 
 
-@app.route("/api/dashboard-followups", methods=["GET"])
-def dashboard_followups():
-    if session.get("role") not in ("admin", "emp"):
-        return jsonify({"success": False, "message": "Staff only"}), 403
+# =====================================================================
+# PERF: shared dashboard helpers (parallel scans, trimmed endData fetch)
+# =====================================================================
+from concurrent.futures import ThreadPoolExecutor
 
-    period = request.args.get("period", "today")
+DASH_END_PROJECTION = {
+    "_id": 0, "Number": 1, "Status": 1, "Next Follow-up Timeline": 1, "Call Status": 1,
+    "Customer Response": 1, "Interest Level": 1, "Customer Name": 1,
+    "Location Interested In": 1, "Property Type": 1, "Budget Range": 1,
+    "Caller Remarks": 1, "Next Call Date": 1, "Call_attempt": 1, "LeadId": 1,
+    "WarmedByAI": 1, "lastUpdatedAt": 1,
+}
+DASH_OVERVIEW_PERIODS = ("today", "this_month", "last_month", "last_3_months", "lifetime")
+DASH_FOLLOWUP_PERIODS = ("today", "this_week", "this_month", "last_month", "last_3_months", "lifetime")
+
+
+def _parallel_lead_scan(query, proj, coll_map):
+    """Scans all 4 lead collections at the same time (pymongo is thread-safe)."""
+    def _one(item):
+        lead_type, coll_name = item
+        return lead_type, list(db[coll_name].find(query, proj))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return list(pool.map(_one, coll_map.items()))
+
+
+def _end_data_map(phones, extra_query=None, chunk_size=1500):
+    """endData docs for many phone numbers: chunked $in queries run in parallel,
+    only the fields the dashboard needs are fetched."""
+    phones = list(phones)
+    out = {}
+    if not phones:
+        return out
+    chunks = [phones[i:i + chunk_size] for i in range(0, len(phones), chunk_size)]
+
+    def _one(chunk):
+        q = {"Number": {"$in": chunk}}
+        if extra_query:
+            q.update(extra_query)
+        return list(db["endData"].find(q, DASH_END_PROJECTION))
+
+    with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
+        for rows in pool.map(_one, chunks):
+            for ed in rows:
+                out[ed.get("Number")] = ed
+    return out
+
+
+def _compute_dashboard_followups(period):
     range_start, range_end = get_followup_period_range(period)
-
-    _fc = _cache_store.get(f"dash_followups:{period}")
-    if _fc and request.args.get("fresh") != "1" and (time.time() - _fc[0]) < 60:
-        return jsonify(_fc[1]), 200
-
     now = datetime.utcnow()
+    collections = {"buying": "Leads", "rental": "RentalLeads",
+                   "selling": "sellingLeads", "agent": "agentLeads"}
 
     def parse_followup_date(s):
         if not s:
@@ -3248,107 +3287,92 @@ def dashboard_followups():
                 continue
         return None
 
-    end_collection = db["endData"]
-    collections = {
-        "buying": "Leads", "rental": "RentalLeads",
-        "selling": "sellingLeads", "agent": "agentLeads"
-    }
+    def _clean(v, default="-"):
+        if v is None or v == "":
+            return default
+        if isinstance(v, float) and math.isnan(v):
+            return default
+        return v
+
+    fu_proj = {"Date": 1, "DateObj": 1, "Phone Number": 1, "LeadType": 1, "Lead Name": 1,
+               "Name": 1, "AssignTo": 1, "Location Interested In": 1, "Property Location": 1,
+               "Property Type": 1, "Budget Range": 1, "Expected Price": 1, "WarmedByAI": 1}
+    fu_query = {"$or": [{"DateObj": {"$gte": JULY_2026_START}}, {"DateObj": {"$exists": False}}]}
+
+    candidate_leads, phones_needed = [], set()
+    for lead_type, leads in _parallel_lead_scan(fu_query, fu_proj, collections):
+        for lead in leads:
+            lead_date = parse_lead_date(lead.get("Date"))
+            if not lead_date or lead_date < JULY_2026_START or lead_date > now:
+                continue
+            phone = normalize_number(lead.get("Phone Number", ""))
+            if not phone:
+                continue
+            if not phone.startswith("91"):
+                phone = "91" + phone
+            candidate_leads.append((lead, lead_type, phone))
+            phones_needed.add(phone)
+
+    # only endData rows that actually HAVE a follow-up date are fetched
+    end_data_map = _end_data_map(phones_needed, {"Next Call Date": {"$nin": [None, ""]}})
 
     followups_list = []
+    for lead, lead_type, phone in candidate_leads:
+        ed = end_data_map.get(phone)
+        if not ed:
+            continue
+        ed_created = ed.get("lastUpdatedAt")
+        if isinstance(ed_created, datetime) and (ed_created < JULY_2026_START or ed_created > now):
+            continue
+        fdate = parse_followup_date(ed.get("Next Call Date"))
+        if not fdate:
+            continue
+        if range_start is not None and not (range_start <= fdate <= range_end):
+            continue
 
+        followups_list.append({
+            "id": str(lead["_id"]),
+            "collection": collections[lead_type],
+            "warmedByAI": bool(lead.get("WarmedByAI")),
+            "leadType": _normalize_lead_type_field(lead.get("LeadType")),
+            "name": _clean(lead.get("Lead Name") or lead.get("Name"), "Unknown"),
+            "phone": phone,
+            "assignedTo": _clean(lead.get("AssignTo"), "Unassigned"),
+            "nextCallDate": _clean(ed.get("Next Call Date")),
+            "nextFollowupTimeline": _clean(ed.get("Next Follow-up Timeline")),
+            "callStatus": _clean(ed.get("Call Status")),
+            "location": _clean(lead.get("Location Interested In") or lead.get("Property Location")),
+            "propertyType": _clean(lead.get("Property Type") or ed.get("Property Type")),
+            "budget": _clean(lead.get("Budget Range") or lead.get("Expected Price")),
+            "customerResponse": _clean(ed.get("Customer Response")),
+            "interestLevel": _clean(ed.get("Interest Level")),
+            "callerRemarks": _clean(ed.get("Caller Remarks")),
+            "callAttempts": ed.get("Call_attempt") if isinstance(ed.get("Call_attempt"), int) else 0,
+        })
+
+    payload = {"success": True, "period": period,
+               "count": len(followups_list), "followups": followups_list}
+    return json.dumps(payload, default=str).encode("utf-8")
+
+
+@app.route("/api/dashboard-followups", methods=["GET"])
+def dashboard_followups():
+    if session.get("role") not in ("admin", "emp"):
+        return jsonify({"success": False, "message": "Staff only"}), 403
+
+    period = request.args.get("period", "today")
+    if period not in DASH_FOLLOWUP_PERIODS:
+        period = "today"
+    ck = f"dash_followups:{period}"
+    if request.args.get("fresh") == "1":
+        invalidate_cache(ck)
     try:
-        # PERF: collect every candidate lead + its normalized phone FIRST,
-        # with zero endData queries yet — then do exactly ONE batched
-        # $in lookup for all their endData docs instead of one find_one()
-        # per lead (this was the N+1 hotspot in this endpoint).
-        candidate_leads = []   # (lead, lead_type, phone)
-        phones_needed = set()
-
-        _fu_proj = {"Date": 1, "DateObj": 1, "Phone Number": 1, "LeadType": 1, "Lead Name": 1,
-                    "Name": 1, "AssignTo": 1, "Location Interested In": 1, "Property Location": 1,
-                    "Property Type": 1, "Budget Range": 1, "Expected Price": 1, "WarmedByAI": 1}
-        _fu_query = {"$or": [{"DateObj": {"$gte": JULY_2026_START}}, {"DateObj": {"$exists": False}}]}
-        for lead_type, coll_name in collections.items():
-            for lead in db[coll_name].find(_fu_query, _fu_proj):
-                lead_date = parse_lead_date(lead.get("Date"))
-                if not lead_date or lead_date < JULY_2026_START or lead_date > now:
-                    continue
-
-                phone = normalize_number(lead.get("Phone Number", ""))
-                if not phone:
-                    continue
-                if not phone.startswith("91"):
-                    phone = "91" + phone
-
-                candidate_leads.append((lead, lead_type, phone))
-                phones_needed.add(phone)
-
-        end_data_map = {}
-        if phones_needed:
-            for ed in end_collection.find({"Number": {"$in": list(phones_needed)}},
-                                          {"CallHistory": 0, "RecentLogs": 0}):
-                end_data_map[ed.get("Number")] = ed
-
-        def _clean(v, default="-"):
-            if v is None or v == "":
-                return default
-            if isinstance(v, float) and math.isnan(v):
-                return default
-            return v
-
-        for lead, lead_type, phone in candidate_leads:
-            ed = end_data_map.get(phone)
-            if not ed:
-                continue
-
-            ed_created = ed.get("lastUpdatedAt")
-            if isinstance(ed_created, datetime):
-                if ed_created < JULY_2026_START or ed_created > now:
-                    continue
-
-            fdate = parse_followup_date(ed.get("Next Call Date"))
-            if not fdate:
-                continue
-
-            if range_start is not None and not (range_start <= fdate <= range_end):
-                continue
-
-            actual_type = _normalize_lead_type_field(lead.get("LeadType"))
-
-            entry = {
-                "id": str(lead["_id"]),
-                "collection": collections[lead_type],
-                "warmedByAI": bool(lead.get("WarmedByAI")),
-                "leadType": actual_type,
-                "name": _clean(lead.get("Lead Name") or lead.get("Name"), "Unknown"),
-                "phone": phone,
-                "assignedTo": _clean(lead.get("AssignTo"), "Unassigned"),
-                "nextCallDate": _clean(ed.get("Next Call Date")),
-                "nextFollowupTimeline": _clean(ed.get("Next Follow-up Timeline")),
-                "callStatus": _clean(ed.get("Call Status")),
-                "location": _clean(lead.get("Location Interested In") or lead.get("Property Location")),
-                "propertyType": _clean(lead.get("Property Type") or ed.get("Property Type")),
-                "budget": _clean(lead.get("Budget Range") or lead.get("Expected Price")),
-                "customerResponse": _clean(ed.get("Customer Response")),
-                "interestLevel": _clean(ed.get("Interest Level")),
-                "callerRemarks": _clean(ed.get("Caller Remarks")),
-                "callAttempts": ed.get("Call_attempt") if isinstance(ed.get("Call_attempt"), int) else 0,
-            }
-
-            followups_list.append(entry)
+        body = cached_swr(ck, 45, lambda: _compute_dashboard_followups(period), max_stale_seconds=1800)
     except Exception as e:
         import traceback
         traceback.print_exc()
         return jsonify({"success": False, "message": str(e)}), 500
-
-    payload = {
-        "success": True,
-        "period": period,
-        "count": len(followups_list),
-        "followups": followups_list
-    }
-    _cache_store[f"dash_followups:{period}"] = (time.time(), payload)
-    return jsonify(payload), 200
+    return Response(body, mimetype="application/json")
 
 
 @app.route("/api/dashboard-intent-leads", methods=["GET"])
@@ -3423,223 +3447,195 @@ def dashboard_intent_leads():
 # requested). For any other period, leads without a parseable "Created At"
 # are excluded (there's no reliable way to place them in a specific window).
 # =============================
+def _compute_dashboard_overview(period):
+    start, end = get_dashboard_period_range(period)
+    now = datetime.utcnow()
+    fmt = "%Y-%m-%d %H:%M:%S"
+    collections = {"buying": "Leads", "rental": "RentalLeads",
+                   "selling": "sellingLeads", "agent": "agentLeads"}
+
+    totals = {"buying": 0, "rental": 0, "selling": 0, "agent": 0, "other": 0}
+    trend_counts, location_counts, qualifying_phones = {}, {}, {}
+
+    proj = {"Created At": 1, "LeadType": 1, "Location Interested In": 1,
+            "Property Location": 1, "Operating City": 1, "Phone Number": 1}
+    query = {}
+    if start is not None:
+        query = {"Created At": {"$gte": start.strftime(fmt), "$lte": end.strftime(fmt)}}
+
+    for _lt, leads in _parallel_lead_scan(query, proj, collections):
+        for lead in leads:
+            created_dt = parse_created_at_str(lead.get("Created At"))
+            if start is not None and (not created_dt or created_dt < start or created_dt > end):
+                continue
+
+            actual_type = _normalize_lead_type_field(lead.get("LeadType"))
+            totals[actual_type] = totals.get(actual_type, 0) + 1
+
+            if created_dt:
+                d_str = created_dt.strftime("%Y-%m-%d")
+                trend_counts[d_str] = trend_counts.get(d_str, 0) + 1
+
+            loc = (lead.get("Location Interested In") or lead.get("Property Location")
+                   or lead.get("Operating City") or "").strip()
+            if loc:
+                location_counts[loc] = location_counts.get(loc, 0) + 1
+
+            phone = normalize_number(lead.get("Phone Number", ""))
+            if phone:
+                if not phone.startswith("91"):
+                    phone = "91" + phone
+                qualifying_phones[phone] = actual_type
+
+    total_leads = sum(totals.values())
+
+    followup_count = pending_count = done_count = lost_count = 0
+    status_counts = {}
+    intent_buckets = {"Hot": [], "Warm": [], "Cold": []}
+    today_list, week_list = [], []
+
+    def map_interest_to_bucket(level):
+        lvl = (level or "").strip().lower()
+        if lvl in ("very high", "high"):
+            return "Hot"
+        if lvl == "medium":
+            return "Warm"
+        if lvl == "cold":
+            return "Cold"
+        return None
+
+    def _clean(v, default="-"):
+        if v is None or v == "":
+            return default
+        if isinstance(v, float) and math.isnan(v):
+            return default
+        return v
+
+    def parse_followup_date(s):
+        if not s:
+            return None
+        s = str(s).strip()
+        for fmt_ in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y"):
+            try:
+                return datetime.strptime(s, fmt_).date()
+            except ValueError:
+                continue
+        return None
+
+    today = now.date()
+    week_start = today - timedelta(days=today.weekday())
+    week_end = week_start + timedelta(days=6)
+
+    for number, ed in _end_data_map(qualifying_phones.keys()).items():
+        lead_type = qualifying_phones.get(number, "buying")
+
+        status_val = (ed.get("Status") or "").strip().lower()
+        if (ed.get("Next Follow-up Timeline") or "").strip():
+            followup_count += 1
+        if status_val == "done":
+            done_count += 1
+        else:
+            pending_count += 1
+
+        call_status = ed.get("Call Status") or "No Log"
+        status_counts[call_status] = status_counts.get(call_status, 0) + 1
+
+        if _is_lost_lead(ed):
+            lost_count += 1
+
+        bucket = map_interest_to_bucket(ed.get("Interest Level"))
+        if bucket:
+            intent_buckets[bucket].append({
+                "number": number, "name": _clean(ed.get("Customer Name"), "Unknown"),
+                "location": _clean(ed.get("Location Interested In")),
+                "propertyType": _clean(ed.get("Property Type")),
+                "budget": _clean(ed.get("Budget Range")),
+                "callStatus": _clean(ed.get("Call Status")),
+                "customerResponse": _clean(ed.get("Customer Response")),
+                "interestLevel": _clean(ed.get("Interest Level")),
+                "callerRemarks": _clean(ed.get("Caller Remarks")),
+                "nextFollowupTimeline": _clean(ed.get("Next Follow-up Timeline")),
+                "nextCallDate": _clean(ed.get("Next Call Date")),
+                "callAttempts": ed.get("Call_attempt") if isinstance(ed.get("Call_attempt"), int) else 0,
+                "leadId": ed.get("LeadId", ""),
+                "type": lead_type,
+                "warmedByAI": bool(ed.get("WarmedByAI")),
+            })
+
+        fdate = parse_followup_date(ed.get("Next Call Date"))
+        if fdate and fdate >= today:
+            entry = {
+                "leadType": lead_type,
+                "name": _clean(ed.get("Customer Name"), "Unknown"),
+                "phone": number, "assignedTo": "-",
+                "nextCallDate": _clean(ed.get("Next Call Date")),
+                "nextFollowupTimeline": _clean(ed.get("Next Follow-up Timeline")),
+                "callStatus": _clean(ed.get("Call Status")),
+                "location": _clean(ed.get("Location Interested In")),
+                "propertyType": _clean(ed.get("Property Type")),
+                "budget": _clean(ed.get("Budget Range")),
+                "customerResponse": _clean(ed.get("Customer Response")),
+                "interestLevel": _clean(ed.get("Interest Level")),
+                "callerRemarks": _clean(ed.get("Caller Remarks")),
+                "callAttempts": ed.get("Call_attempt") if isinstance(ed.get("Call_attempt"), int) else 0,
+            }
+            if fdate == today:
+                today_list.append(entry)
+            elif week_start <= fdate <= week_end:
+                week_list.append(entry)
+
+    call_query = {}
+    if start is not None:
+        call_query["CreatedAt"] = {"$gte": start, "$lte": end}
+    by_employee, calls_period_total = {}, 0
+    for r in call_logs_collection.aggregate([
+        {"$match": call_query},
+        {"$group": {"_id": "$CalledBy", "c": {"$sum": 1}}}
+    ]):
+        name = r["_id"] or "Unknown"
+        by_employee[name] = by_employee.get(name, 0) + r["c"]
+        calls_period_total += r["c"]
+
+    top_locations = dict(sorted(location_counts.items(), key=lambda x: -x[1])[:5])
+
+    payload = {
+        "success": True, "period": period,
+        "totals": {"total": total_leads, **totals},
+        "pipeline": {"followup_count": followup_count, "pending_count": pending_count,
+                     "done_count": done_count, "calls_period_total": calls_period_total,
+                     "lost_count": lost_count},
+        "team_activity": {"by_employee": by_employee},
+        "intent": {
+            "hotCount": len(intent_buckets["Hot"]), "warmCount": len(intent_buckets["Warm"]),
+            "coldCount": len(intent_buckets["Cold"]),
+            "hotLeads": intent_buckets["Hot"], "warmLeads": intent_buckets["Warm"],
+            "coldLeads": intent_buckets["Cold"]
+        },
+        "followups": {"todayCount": len(today_list), "weekCount": len(week_list),
+                      "todayLeads": today_list, "weekLeads": week_list},
+        "trend": trend_counts, "status_breakdown": status_counts, "top_locations": top_locations
+    }
+    return json.dumps(payload, default=str).encode("utf-8")
+
+
 @app.route("/api/dashboard-overview", methods=["GET"])
 def dashboard_overview():
     if session.get("role") not in ("admin", "emp"):
         return jsonify({"success": False, "message": "Staff only"}), 403
 
     period = request.args.get("period", "lifetime")
-    start, end = get_dashboard_period_range(period)
-    now = datetime.utcnow()
-
-    collections = {
-        "buying": "Leads", "rental": "RentalLeads",
-        "selling": "sellingLeads", "agent": "agentLeads"
-    }
-
-    _dc = _cache_store.get(f"dash_overview:{period}")
-    if _dc and request.args.get("fresh") != "1" and (time.time() - _dc[0]) < 60:
-        return jsonify(_dc[1]), 200
-
-    totals = {"buying": 0, "rental": 0, "selling": 0, "agent": 0, "other": 0}
-    trend_counts = {}       # "YYYY-MM-DD" -> count
-    location_counts = {}    # location -> count
-    qualifying_phones = {}  # normalized "91xxxxxxxxxx" -> leadType
-
+    if period not in DASH_OVERVIEW_PERIODS:
+        period = "lifetime"
+    ck = f"dash_overview:{period}"
+    if request.args.get("fresh") == "1":
+        invalidate_cache(ck)
     try:
-        _dash_proj = {"Created At": 1, "LeadType": 1, "Location Interested In": 1,
-                      "Property Location": 1, "Operating City": 1, "Phone Number": 1}
-        _dash_query = {}
-        if start is not None:
-            _dash_query = {"Created At": {"$gte": start.strftime("%Y-%m-%d %H:%M:%S"),
-                                          "$lte": end.strftime("%Y-%m-%d %H:%M:%S")}}
-        for lead_type, coll_name in collections.items():
-            for lead in db[coll_name].find(_dash_query, _dash_proj):
-                created_dt = parse_created_at_str(lead.get("Created At"))
-
-                if start is not None:
-                    if not created_dt or created_dt < start or created_dt > end:
-                        continue
-                # lifetime (start is None): include regardless of Created At —
-                # leads with no Created At only ever show up under "lifetime"
-
-                # CHANGED: bucket by the lead's ACTUAL "LeadType" field
-                # (same mapping /api/dashboard-leads-by-type already uses),
-                # not by which collection the doc happens to live in.
-                actual_type = _normalize_lead_type_field(lead.get("LeadType"))
-                totals[actual_type] = totals.get(actual_type, 0) + 1
-
-                if created_dt:
-                    d_str = created_dt.strftime("%Y-%m-%d")
-                    trend_counts[d_str] = trend_counts.get(d_str, 0) + 1
-
-                loc = (lead.get("Location Interested In") or lead.get("Property Location")
-                       or lead.get("Operating City") or "").strip()
-                if loc:
-                    location_counts[loc] = location_counts.get(loc, 0) + 1
-
-                phone = normalize_number(lead.get("Phone Number", ""))
-                if phone:
-                    if not phone.startswith("91"):
-                        phone = "91" + phone
-                    qualifying_phones[phone] = actual_type
-
-        total_leads = sum(totals.values())
-
-        # ---- Pipeline health / status breakdown / intent / follow-ups ----
-        # PERF: this was already using a batched $in lookup — kept as-is.
-        end_collection = db["endData"]
-        followup_count = pending_count = done_count = lost_count = 0
-        status_counts = {}
-        intent_buckets = {"Hot": [], "Warm": [], "Cold": []}
-        today_list, week_list = [], []
-
-        def map_interest_to_bucket(level):
-            lvl = (level or "").strip().lower()
-            if lvl in ("very high", "high"):
-                return "Hot"
-            if lvl == "medium":
-                return "Warm"
-            if lvl == "cold":
-                return "Cold"
-            return None
-
-        def _clean(v, default="-"):
-            if v is None or v == "":
-                return default
-            if isinstance(v, float) and math.isnan(v):
-                return default
-            return v
-
-        def parse_followup_date(s):
-            if not s:
-                return None
-            s = str(s).strip()
-            for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y"):
-                try:
-                    return datetime.strptime(s, fmt).date()
-                except ValueError:
-                    continue
-            return None
-
-        today = now.date()
-        week_start = today - timedelta(days=today.weekday())
-        week_end = week_start + timedelta(days=6)
-
-        if qualifying_phones:
-            for ed in end_collection.find({"Number": {"$in": list(qualifying_phones.keys())}},
-                                          {"CallHistory": 0, "RecentLogs": 0}):
-                number = ed.get("Number")
-                lead_type = qualifying_phones.get(number, "buying")
-
-                status_val = (ed.get("Status") or "").strip().lower()
-                followup_val = (ed.get("Next Follow-up Timeline") or "").strip()
-                if followup_val:
-                    followup_count += 1
-                if status_val == "done":
-                    done_count += 1
-                else:
-                    pending_count += 1
-
-                call_status = ed.get("Call Status") or "No Log"
-                status_counts[call_status] = status_counts.get(call_status, 0) + 1
-
-                if _is_lost_lead(ed):
-                    lost_count += 1
-
-                bucket = map_interest_to_bucket(ed.get("Interest Level"))
-                if bucket:
-                    intent_buckets[bucket].append({
-                        "number": number, "name": _clean(ed.get("Customer Name"), "Unknown"),
-                        "location": _clean(ed.get("Location Interested In")),
-                        "propertyType": _clean(ed.get("Property Type")),
-                        "budget": _clean(ed.get("Budget Range")),
-                        "callStatus": _clean(ed.get("Call Status")),
-                        "customerResponse": _clean(ed.get("Customer Response")),
-                        "interestLevel": _clean(ed.get("Interest Level")),
-                        "callerRemarks": _clean(ed.get("Caller Remarks")),
-                        "nextFollowupTimeline": _clean(ed.get("Next Follow-up Timeline")),
-                        "nextCallDate": _clean(ed.get("Next Call Date")),
-                        "callAttempts": ed.get("Call_attempt") if isinstance(ed.get("Call_attempt"), int) else 0,
-                        "leadId": ed.get("LeadId", ""),
-                        "type": lead_type,
-                        "warmedByAI": bool(ed.get("WarmedByAI")),
-                    })
-
-                fdate = parse_followup_date(ed.get("Next Call Date"))
-                if fdate and fdate >= today:
-                    entry = {
-                        "leadType": lead_type,
-                        "name": _clean(ed.get("Customer Name"), "Unknown"),
-                        "phone": number,
-                        "assignedTo": "-",
-                        "nextCallDate": _clean(ed.get("Next Call Date")),
-                        "nextFollowupTimeline": _clean(ed.get("Next Follow-up Timeline")),
-                        "callStatus": _clean(ed.get("Call Status")),
-                        "location": _clean(ed.get("Location Interested In")),
-                        "propertyType": _clean(ed.get("Property Type")),
-                        "budget": _clean(ed.get("Budget Range")),
-                        "customerResponse": _clean(ed.get("Customer Response")),
-                        "interestLevel": _clean(ed.get("Interest Level")),
-                        "callerRemarks": _clean(ed.get("Caller Remarks")),
-                        "callAttempts": ed.get("Call_attempt") if isinstance(ed.get("Call_attempt"), int) else 0,
-                    }
-                    if fdate == today:
-                        today_list.append(entry)
-                    elif week_start <= fdate <= week_end:
-                        week_list.append(entry)
-
-        # ---- Team activity: calls within the selected period, by the call log's own timestamp ----
-        call_query = {}
-        if start is not None:
-            call_query["CreatedAt"] = {"$gte": start, "$lte": end}
-        by_employee = {}
-        calls_period_total = 0
-        for r in call_logs_collection.aggregate([
-            {"$match": call_query},
-            {"$group": {"_id": "$CalledBy", "c": {"$sum": 1}}}
-        ]):
-            name = r["_id"] or "Unknown"
-            by_employee[name] = by_employee.get(name, 0) + r["c"]
-            calls_period_total += r["c"]
-
-        top_locations = dict(sorted(location_counts.items(), key=lambda x: -x[1])[:5])
-
-        payload = {
-            "success": True,
-            "period": period,
-            "totals": {"total": total_leads, **totals},
-            "pipeline": {
-                "followup_count": followup_count,
-                "pending_count": pending_count,
-                "done_count": done_count,
-                "calls_period_total": calls_period_total,
-                "lost_count": lost_count
-            },
-            "team_activity": {"by_employee": by_employee},
-            "intent": {
-                "hotCount": len(intent_buckets["Hot"]),
-                "warmCount": len(intent_buckets["Warm"]),
-                "coldCount": len(intent_buckets["Cold"]),
-                "hotLeads": intent_buckets["Hot"],
-                "warmLeads": intent_buckets["Warm"],
-                "coldLeads": intent_buckets["Cold"]
-            },
-            "followups": {
-                "todayCount": len(today_list), "weekCount": len(week_list),
-                "todayLeads": today_list, "weekLeads": week_list
-            },
-            "trend": trend_counts,
-            "status_breakdown": status_counts,
-            "top_locations": top_locations
-        }
-        _cache_store[f"dash_overview:{period}"] = (time.time(), payload)
-        return jsonify(payload), 200
-
+        body = cached_swr(ck, 45, lambda: _compute_dashboard_overview(period), max_stale_seconds=1800)
     except Exception as e:
         import traceback
         traceback.print_exc()
         return jsonify({"success": False, "message": str(e)}), 500
+    return Response(body, mimetype="application/json")
 
 
 def _normalize_lead_type_field(lt):
@@ -5457,7 +5453,7 @@ def inventory_dashboard_stats():
     # PERF: this endpoint scans 3 whole collections + does O(n*m) partner
     # matching in Python — cache the computed result briefly so rapid
     # dashboard refreshes/tab-switches don't recompute it every time.
-    result = cached("inventory_dashboard_stats", 15, _compute)
+    result = cached_swr("inventory_dashboard_stats", 15, _compute, max_stale_seconds=1800)
     return jsonify(result), 200
 
 
@@ -11316,6 +11312,20 @@ def wa_delete():
     )
     return jsonify({"success": True}), 200
 
+def _wb_live_instances():
+    """Wirebase instance list, cached 20s so the dashboard never waits on an external API."""
+    def _load():
+        ok, d, _ = wb_dev("GET", "/instances", timeout=8)
+        out = {}
+        if ok:
+            for it in _wb_list(d, "instances"):
+                iid = str(it.get("id") or it.get("_id") or it.get("instanceId") or "")
+                if iid:
+                    out[iid] = it
+        return out
+    return cached_swr("wb_live_instances", 20, _load, max_stale_seconds=600)
+
+
 @app.route("/api/wa/dashboard-status", methods=["GET"])
 def wa_dashboard_status():
     """Only people SELECTED in Round Robin (and the Super Admin) see anything.
@@ -11335,13 +11345,7 @@ def wa_dashboard_status():
         return jsonify({"success": True, "show": False, "data": []}), 200
 
     whs = {w["employeeNumber"]: w for w in team_webhooks_collection.find()}
-    live = {}
-    ok, d, _ = wb_dev("GET", "/instances")
-    if ok:
-        for it in _wb_list(d, "instances"):
-            iid = str(it.get("id") or it.get("_id") or it.get("instanceId") or "")
-            if iid:
-                live[iid] = it
+    live = _wb_live_instances()
 
     def state_for(num):
         wh = whs.get(num)
@@ -16436,7 +16440,18 @@ def _perf_warmup_loop():
                 _leads_json_bytes(c)
             except Exception as e:
                 print(f"[perf] warm failed for {c}: {e}")
-        time.sleep(45)
+        for p in ("lifetime", "today", "this_month"):
+            try:
+                cached_swr(f"dash_overview:{p}", 45,
+                           lambda p=p: _compute_dashboard_overview(p), max_stale_seconds=1800)
+            except Exception as e:
+                print(f"[perf] dashboard warm failed ({p}): {e}")
+        try:
+            cached_swr("dash_followups:today", 45,
+                       lambda: _compute_dashboard_followups("today"), max_stale_seconds=1800)
+        except Exception as e:
+            print(f"[perf] followups warm failed: {e}")
+        time.sleep(40)
 
 
 if os.environ.get("WERKZEUG_RUN_MAIN") == "true" or not app.debug:
@@ -16444,6 +16459,9 @@ if os.environ.get("WERKZEUG_RUN_MAIN") == "true" or not app.debug:
 
 import followup90
 followup90.register(globals())   # 90-day follow-up engine (routes + scheduler)
+
+import ytauto
+ytauto.register(globals())       # YouTube auto-publisher (routes + worker)
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=8000)

@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>YouTube Studio · Nisha Homes</title>
+<link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Playfair+Display:wght@700;900&display=swap" rel="stylesheet">
+<style>
+:root{--primary:#2D3142;--deep:#1e2235;--mid:#3a3f56;--accent:#EF8354;--accent2:#FFA07A;--glow:rgba(239,131,84,.22);--bg:#F6F4EF;--text:#2D3142;--soft:#6B7280;--bd:#E5E7EB;--ok:#10B981;--warn:#F59E0B;--bad:#EF4444;--info:#3B82F6;--sh:0 6px 24px rgba(45,49,66,.10);--sh-sm:0 2px 8px rgba(45,49,66,.07);--r:14px}
+*,*::before,*::after{margin:0;padding:0;box-sizing:border-box}
+body{font-family:'DM Sans',sans-serif;background:var(--bg);color:var(--text);min-height:100vh}
+button{font-family:inherit;cursor:pointer;border:none;background:none}
+a{color:inherit;text-decoration:none}
+.topbar{position:sticky;top:0;z-index:50;height:60px;background:var(--deep);display:flex;align-items:center;gap:14px;padding:0 20px;box-shadow:0 2px 16px rgba(0,0,0,.2)}
+.topbar .back{width:34px;height:34px;border-radius:9px;background:rgba(255,255,255,.08);color:#fff;display:flex;align-items:center;justify-content:center}
+.topbar .ttl{font-family:'Playfair Display',serif;font-weight:900;font-size:1.15rem;color:#fff}
+.topbar .ttl span{color:var(--accent)}
+.pill{margin-left:auto;display:flex;align-items:center;gap:8px;padding:7px 13px;border-radius:100px;background:rgba(255,255,255,.08);color:rgba(255,255,255,.85);font-size:.76rem;font-weight:600}
+.dot{width:8px;height:8px;border-radius:50%;background:#9CA3AF}.dot.ok{background:var(--ok);box-shadow:0 0 0 3px rgba(16,185,129,.2)}.dot.bad{background:var(--bad)}
+.wrap{max-width:1200px;margin:0 auto;padding:22px 18px 60px}
+.eyebrow{font-size:.68rem;font-weight:700;letter-spacing:1.8px;text-transform:uppercase;color:var(--accent)}
+h1{font-family:'Playfair Display',serif;font-size:1.9rem;font-weight:900;letter-spacing:-.6px;margin:4px 0 18px}
+.hero{display:grid;grid-template-columns:repeat(2,1fr);border-radius:22px;overflow:hidden;color:#fff;margin-bottom:18px;background:radial-gradient(120% 160% at 0 0,#323858,#1e2235 55%,#151827);box-shadow:0 30px 60px -24px rgba(20,22,38,.6)}
+@media(min-width:760px){.hero{grid-template-columns:repeat(5,1fr)}}
+.kpi{padding:20px 22px;border-left:1px solid rgba(255,255,255,.08);border-top:1px solid rgba(255,255,255,.08)}
+.kpi-l{font-size:.64rem;font-weight:700;letter-spacing:1.3px;text-transform:uppercase;color:rgba(255,255,255,.5)}
+.kpi-v{font-family:'Playfair Display',serif;font-size:2.1rem;font-weight:900;margin-top:8px;line-height:1}
+.kpi-s{font-size:.72rem;color:rgba(255,255,255,.42);margin-top:5px}
+.seg{display:inline-flex;background:#fff;border:1px solid rgba(45,49,66,.08);border-radius:100px;padding:4px;box-shadow:var(--sh-sm);margin-bottom:18px;max-width:100%;overflow-x:auto}
+.seg button{padding:9px 18px;border-radius:100px;font-size:.8rem;font-weight:600;color:var(--soft);white-space:nowrap}
+.seg button.on{background:var(--deep);color:#fff}
+.card{background:#fff;border:1px solid rgba(45,49,66,.07);border-radius:18px;box-shadow:0 1px 2px rgba(45,49,66,.04),0 18px 40px -20px rgba(45,49,66,.16);padding:18px 20px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:14px}
+.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.btn{padding:9px 14px;border-radius:9px;border:1.5px solid var(--bd);background:#fff;font-size:.78rem;font-weight:600;color:var(--soft);transition:.2s}
+.btn:hover{border-color:var(--accent);color:var(--accent)}
+.btn.pri{background:var(--accent);border-color:var(--accent);color:#fff;box-shadow:0 4px 12px var(--glow)}
+.btn.pri:hover{background:var(--accent2);color:#fff}
+.btn.dng:hover{border-color:var(--bad);color:var(--bad)}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.chip{padding:7px 13px;border-radius:100px;border:1.5px solid var(--bd);background:#fff;font-size:.76rem;font-weight:600;color:var(--soft)}
+.chip.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.chip b{margin-left:4px}
+.badge{display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:100px;font-size:.7rem;font-weight:700}
+.badge::before{content:'';width:6px;height:6px;border-radius:50%;background:currentColor}
+.b-gray{background:rgba(107,114,128,.12);color:#6b7280}.b-info{background:rgba(59,130,246,.12);color:#2563eb}.b-warn{background:rgba(245,158,11,.14);color:#d97706}.b-ok{background:rgba(16,185,129,.12);color:#059669}.b-bad{background:rgba(239,68,68,.12);color:#dc2626}.b-acc{background:rgba(239,131,84,.14);color:var(--accent)}
+.muted{color:var(--soft);font-size:.78rem}
+.avatar{width:46px;height:46px;border-radius:50%;object-fit:cover;background:var(--mid);flex-shrink:0}
+.name{font-weight:700;color:var(--primary)}
+.warnbox{background:#FFF7ED;border:1.5px solid #FDBA74;border-radius:14px;padding:14px 18px;margin-bottom:18px;font-size:.84rem}
+.warnbox code{background:#fff;padding:2px 6px;border-radius:6px;font-size:.78rem;word-break:break-all}
+.qcard{display:flex;flex-direction:column;gap:8px;border-left:4px solid var(--c,var(--accent))}
+.qtitle{font-weight:700;font-size:.95rem;line-height:1.35}
+.qdesc{font-size:.8rem;color:var(--soft);display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;white-space:pre-line}
+.err{font-size:.76rem;color:#dc2626;background:rgba(239,68,68,.08);padding:6px 10px;border-radius:8px}
+.mo{position:fixed;inset:0;background:rgba(30,34,53,.82);backdrop-filter:blur(8px);display:none;align-items:center;justify-content:center;z-index:200;padding:18px}
+.mo.on{display:flex}
+.modal{background:#fff;border-radius:20px;padding:24px;max-width:620px;width:100%;max-height:92vh;overflow-y:auto}
+.modal h2{font-family:'Playfair Display',serif;font-size:1.35rem;margin-bottom:16px}
+.f{margin-bottom:13px}.f label{display:block;font-size:.68rem;font-weight:700;letter-spacing:.6px;text-transform:uppercase;color:var(--soft);margin-bottom:5px}
+.f input,.f select,.f textarea{width:100%;padding:10px 12px;border:1.5px solid var(--bd);border-radius:9px;font-family:inherit;font-size:.86rem;color:var(--text);background:#fff}
+.f input:focus,.f select:focus,.f textarea:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--glow)}
+.f textarea{min-height:90px;resize:vertical}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.chk{display:flex;align-items:center;gap:8px;font-size:.84rem;margin:6px 0}
+.chk input{accent-color:var(--accent);width:16px;height:16px}
+#toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%) translateY(30px);background:var(--deep);color:#fff;padding:11px 20px;border-radius:100px;font-size:.84rem;font-weight:600;opacity:0;transition:.3s;z-index:300;pointer-events:none;max-width:90vw}
+#toast.on{opacity:1;transform:translateX(-50%) translateY(0)}
+.empty{padding:50px 10px;text-align:center;color:var(--soft)}
+.tab{display:none}.tab.on{display:block}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <a class="back" href="/admin" title="Back to dashboard">←</a>
+  <div class="ttl">YouTube <span>Studio</span></div>
+  <div class="pill"><span class="dot" id="wDot"></span><span id="wTxt">Worker…</span></div>
+</header>
+
+<main class="wrap">
+  <div class="eyebrow">Drive → AI → YouTube</div>
+  <h1>Auto-Publisher</h1>
+  <div id="setup"></div>
+  <section class="hero" id="stats"></section>
+
+  <nav class="seg" id="tabs">
+    <button data-act="tab" data-t="queue" class="on">Queue</button>
+    <button data-act="tab" data-t="routes">Routes</button>
+    <button data-act="tab" data-t="channels">Channels</button>
+    <button data-act="tab" data-t="libs">Libraries</button>
+  </nav>
+
+  <section class="tab on" id="tab-queue">
+    <div class="row" style="margin-bottom:14px">
+      <select id="qRoute" class="btn" style="max-width:240px"></select>
+      <div class="row" id="qChips" style="flex:1"></div>
+      <button class="btn pri" id="approveAllBtn" data-act="approveAll" style="display:none">Approve all reviewed</button>
+    </div>
+    <div class="grid" id="qList"></div>
+  </section>
+
+  <section class="tab" id="tab-routes">
+    <div class="row" style="margin-bottom:14px"><button class="btn pri" data-act="newRoute">+ New route</button>
+      <span class="muted">A route = one Drive library → one YouTube channel, with its own limits and AI style.</span></div>
+    <div class="grid" id="rList"></div>
+  </section>
+
+  <section class="tab" id="tab-channels">
+    <div class="row" style="margin-bottom:14px"><button class="btn pri" data-act="connect">+ Connect YouTube channel</button>
+      <span class="muted">Each connect = ONE channel. For a second channel on the same Google account, click again and pick the other channel on Google's screen.</span></div>
+    <div class="grid" id="cList"></div>
+  </section>
+
+  <section class="tab" id="tab-libs">
+    <div class="card" style="margin-bottom:16px">
+      <div class="name" style="margin-bottom:12px">Add a Drive library</div>
+      <div class="two"><div class="f"><label>Name</label><input id="lName" placeholder="e.g. South Delhi walkthroughs"></div>
+        <div class="f"><label>Read with Google account</label><select id="lConn"></select></div></div>
+      <div class="f"><label>Drive folder link</label><input id="lUrl" placeholder="https://drive.google.com/drive/folders/…"></div>
+      <button class="btn pri" data-act="addLib">Add library</button>
+    </div>
+    <div class="grid" id="lList"></div>
+  </section>
+</main>
+
+<div class="mo" id="modal"><div class="modal" id="modalBody"></div></div>
+<div id="toast"></div>
+
+<script>
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+async function api(url,body,method){
+  const o={method:method||(body?'POST':'GET'),headers:{}};
+  if(body){o.headers['Content-Type']='application/json';o.body=JSON.stringify(body)}
+  const r=await fetch(url,o);let j={};try{j=await r.json()}catch(e){}
+  if(!r.ok||j.success===false)throw new Error(j.message||('HTTP '+r.status));
+  return j;
+}
+function toast(m){const t=$('#toast');t.textContent=m;t.classList.add('on');clearTimeout(toast.t);toast.t=setTimeout(()=>t.classList.remove('on'),3200)}
+const S={conns:[],libs:[],autos:[],queue:[],counts:{},tab:'queue',qRoute:'',qStatus:'review',ov:null};
+const ST={queued:['Waiting','b-gray'],analyzing:['AI analysing','b-info'],review:['Needs review','b-warn'],approved:['Ready to upload','b-acc'],uploading:['Uploading','b-info'],done:['Published','b-ok'],failed:['Failed','b-bad'],skipped:['Skipped','b-gray']};
+const CATS={22:'People & Blogs',24:'Entertainment',27:'Education',28:'Science & Tech',25:'News & Politics',26:'Howto & Style',19:'Travel & Events',23:'Comedy',10:'Music',17:'Sports'};
+
+/* ---------- loaders ---------- */
+async function loadOv(){try{S.ov=await api('/api/yt/overview');renderOv()}catch(e){}}
+async function loadConns(){S.conns=(await api('/api/yt/connections')).data;renderChannels();fillSelects()}
+async function loadLibs(){S.libs=(await api('/api/yt/libraries')).data;renderLibs()}
+async function loadAutos(){S.autos=(await api('/api/yt/automations')).data;renderRoutes();fillSelects()}
+async function loadQueue(){
+  const j=await api(`/api/yt/queue?automationId=${encodeURIComponent(S.qRoute)}&status=${S.qStatus}`);
+  S.queue=j.data;S.counts=j.counts;renderQueue();
+}
+async function refresh(){
+  if($('#modal').classList.contains('on'))return;
+  await Promise.all([loadOv(),loadAutos()]).catch(()=>{});
+  if(S.tab==='queue')await loadQueue().catch(()=>{});
+}
+
+/* ---------- renderers ---------- */
+function renderOv(){
+  const o=S.ov,c=o.counts||{};
+  $('#wDot').className='dot '+(o.workerOnline?'ok':'bad');
+  $('#wTxt').textContent=o.workerOnline?'Worker running':'Worker offline';
+  const kp=(l,v,s)=>`<div class="kpi"><div class="kpi-l">${l}</div><div class="kpi-v">${v}</div><div class="kpi-s">${s}</div></div>`;
+  $('#stats').innerHTML=kp('Channels',o.channels,o.libraries+' libraries')+kp('Active routes',o.activeRoutes,'running now')
+    +kp('Needs review',c.review||0,'waiting for you')+kp('Ready to upload',(c.approved||0)+(c.uploading||0),(c.queued||0)+' waiting for AI')
+    +kp('Published today',`${o.uploadedToday}<span style="font-size:1rem;opacity:.5">/${o.dailyCap}</span>`,o.quotaPausedUntil?'Quota paused until '+esc(o.quotaPausedUntil):'YouTube API daily cap');
+  const s=o.setup,miss=[];
+  if(!s.packages)miss.push('Python packages: <code>pip install google-api-python-client google-auth google-auth-httplib2 cryptography</code>');
+  if(!s.google)miss.push('Add <code>GOOGLE_CLIENT_ID</code> and <code>GOOGLE_CLIENT_SECRET</code> to .env');
+  if(!s.openrouter)miss.push('<code>OPENROUTER_API_KEY</code> is missing');
+  if(!s.ffmpeg)miss.push('ffmpeg / ffprobe not installed on the server');
+  $('#setup').innerHTML=miss.length?`<div class="warnbox"><b>Setup needed</b><ul style="margin:6px 0 0 18px">${miss.map(m=>'<li>'+m+'</li>').join('')}</ul>
+    <div class="muted" style="margin-top:8px">Google Console redirect URI to register: <code>${esc(s.redirectUri)}</code></div></div>`:'';
+}
+function renderChannels(){
+  $('#cList').innerHTML=S.conns.length?S.conns.map(c=>`<div class="card"><div class="row">
+    ${c.thumb?`<img class="avatar" src="${esc(c.thumb)}" referrerpolicy="no-referrer">`:'<div class="avatar"></div>'}
+    <div style="min-width:0;flex:1"><div class="name">${esc(c.title)}</div><div class="muted">${esc(c.customUrl||c.email)}</div></div>
+    <span class="badge ${c.status==='active'?'b-ok':'b-bad'}">${c.status==='active'?'Connected':'Reconnect'}</span></div>
+    <div class="muted" style="margin:10px 0">${esc(c.email)} · ${esc(c.subscribers||0)} subs · ${c.uploads} uploaded here</div>
+    <div class="row">${c.status!=='active'?'<button class="btn pri" data-act="connect">Reconnect</button>':''}
+    <button class="btn dng" data-act="rmConn" data-id="${c.id}">Remove</button></div></div>`).join(''):'<div class="empty">No channel connected yet.</div>';
+}
+function renderLibs(){
+  $('#lList').innerHTML=S.libs.length?S.libs.map(l=>`<div class="card"><div class="name">📁 ${esc(l.name)}</div>
+    <div class="muted" style="margin:6px 0 12px">Folder: ${esc(l.folderName)} · read via ${esc(l.readerName)} · used by ${l.routes} route(s)</div>
+    <div class="row"><button class="btn" data-act="scanLib" data-id="${l.id}">Scan videos</button>
+    <button class="btn dng" data-act="rmLib" data-id="${l.id}">Remove</button></div></div>`).join(''):'<div class="empty">No library yet. Add a Drive folder above.</div>';
+}
+function renderRoutes(){
+  $('#rList').innerHTML=S.autos.length?S.autos.map(a=>{const c=a.counts||{};return `<div class="card">
+    <div class="row" style="justify-content:space-between"><div class="name">${esc(a.name)}</div><span class="badge ${a.active?'b-ok':'b-gray'}">${a.active?'Running':'Paused'}</span></div>
+    <div class="muted" style="margin:6px 0 10px">📁 ${esc(a.libraryName)} → ▶ ${esc(a.channelTitle)}</div>
+    <div class="row" style="gap:6px;margin-bottom:10px"><span class="badge b-acc">${a.mode==='auto'?'Auto-publish':'Review first'}</span>
+      <span class="badge b-info">${a.privacy}</span><span class="badge b-gray">${a.dailyLimit}/day</span><span class="badge b-gray">${a.windowStart}:00–${a.windowEnd}:00 IST</span></div>
+    <div class="muted">Waiting ${c.queued||0} · Review ${c.review||0} · Ready ${c.approved||0} · Published ${c.done||0} · Failed ${c.failed||0}</div>
+    <div class="muted" style="margin:6px 0 ${a.lastSyncError?6:12}px">Last sync: ${esc(a.lastSync||'never')}${a.lastSyncFound!=null?` · ${a.lastSyncFound} videos in folder`:''}</div>
+    ${a.lastSyncError?`<div class="err" style="margin-bottom:10px">${esc(a.lastSyncError)}</div>`:''}
+    <div class="row"><button class="btn" data-act="toggleRoute" data-id="${a.id}">${a.active?'Pause':'Resume'}</button>
+    <button class="btn" data-act="syncRoute" data-id="${a.id}">Sync now</button><button class="btn" data-act="editRoute" data-id="${a.id}">Edit</button>
+    <button class="btn dng" data-act="rmRoute" data-id="${a.id}">Delete</button></div></div>`}).join(''):'<div class="empty">No routes yet. Connect a channel, add a library, then create a route.</div>';
+}
+function renderQueue(){
+  const sel=$('#qRoute'),keep=S.qRoute;
+  sel.innerHTML='<option value="">All routes</option>'+S.autos.map(a=>`<option value="${a.id}" ${a.id===keep?'selected':''}>${esc(a.name)}</option>`).join('');
+  const keys=['review','approved','queued','analyzing','uploading','done','failed','skipped'];
+  $('#qChips').innerHTML=keys.map(k=>`<button class="chip ${S.qStatus===k?'on':''}" data-act="qStatus" data-s="${k}">${ST[k][0]}<b>${S.counts[k]||0}</b></button>`).join('');
+  $('#approveAllBtn').style.display=(S.counts.review||0)>0?'':'none';
+  $('#qList').innerHTML=S.queue.length?S.queue.map(qCard).join(''):'<div class="empty">Nothing here.</div>';
+}
+function qCard(q){
+  const [lab,cls]=ST[q.status]||[q.status,'b-gray'];
+  const colors={review:'#F59E0B',approved:'#EF8354',done:'#10B981',failed:'#EF4444'};
+  let acts='';const id=`data-id="${q.id}"`;
+  if(q.status==='review')acts=`<button class="btn pri" data-act="qApprove" ${id}>Approve</button><button class="btn" data-act="qEdit" ${id}>Edit</button><button class="btn" data-act="qRegen" ${id}>Regenerate</button><button class="btn dng" data-act="qSkip" ${id}>Skip</button>`;
+  else if(q.status==='approved')acts=`<button class="btn" data-act="qEdit" ${id}>Edit</button><button class="btn dng" data-act="qSkip" ${id}>Skip</button>`;
+  else if(q.status==='failed')acts=`<button class="btn pri" data-act="qRetry" ${id}>Retry</button><button class="btn" data-act="qRegen" ${id}>Regenerate</button><button class="btn dng" data-act="qSkip" ${id}>Skip</button>`;
+  else if(q.status==='skipped')acts=`<button class="btn" data-act="qRetry" ${id}>Restore</button>`;
+  else if(q.status==='queued')acts=`<button class="btn dng" data-act="qSkip" ${id}>Skip</button>`;
+  else if(q.status==='done')acts=`<a class="btn pri" href="${esc(q.url)}" target="_blank" rel="noopener">Watch on YouTube ↗</a>`;
+  const dur=q.duration?` · ${Math.floor(q.duration/60)}:${String(q.duration%60).padStart(2,'0')}`:'';
+  return `<div class="card qcard" style="--c:${colors[q.status]||'#9CA3AF'}">
+    <div class="row" style="justify-content:space-between"><span class="badge ${cls}">${lab}${q.status==='uploading'?' '+q.progress+'%':''}</span><span class="muted">${esc(q.route)} → ${esc(q.channel)}</span></div>
+    <div class="qtitle">${esc(q.title||q.fileName)}</div>
+    ${q.description?`<div class="qdesc">${esc(q.description)}</div>`:''}
+    ${(q.hashtags||[]).length?`<div class="muted">${q.hashtags.map(h=>'#'+esc(h)).join(' ')}</div>`:''}
+    <div class="muted">🎞 ${esc(q.fileName)} · ${q.sizeMB} MB${dur}${q.vertical?' · vertical':''}${q.uploadedAt?' · '+esc(q.uploadedAt):''}</div>
+    ${q.error?`<div class="err">${esc(q.error)}</div>`:''}<div class="row">${acts}</div></div>`;
+}
+function fillSelects(){
+  const conn=S.conns.map(c=>`<option value="${c.id}">${esc(c.title)} (${esc(c.email)})</option>`).join('');
+  const el=$('#lConn');if(el)el.innerHTML=conn||'<option value="">Connect a channel first</option>';
+}
+
+/* ---------- modals ---------- */
+function openModal(html){$('#modalBody').innerHTML=html;$('#modal').classList.add('on')}
+function closeModal(){$('#modal').classList.remove('on')}
+$('#modal').addEventListener('click',e=>{if(e.target.id==='modal')closeModal()});
+
+function editModal(id){
+  const q=S.queue.find(x=>x.id===id);if(!q)return;
+  openModal(`<h2>Edit metadata</h2>
+  <div class="f"><label>Title <span id="tc">${q.title.length}</span>/100</label><input id="eTitle" maxlength="100" value="${esc(q.title)}" oninput="document.getElementById('tc').textContent=this.value.length"></div>
+  <div class="f"><label>Description</label><textarea id="eDesc" style="min-height:220px">${esc(q.description)}</textarea></div>
+  <div class="f"><label>Tags (comma separated)</label><input id="eTags" value="${esc((q.tags||[]).join(', '))}"></div>
+  <div class="row"><button class="btn pri" data-act="qSaveApprove" data-id="${id}">Save &amp; approve</button><button class="btn" data-act="qSave" data-id="${id}">Save</button><button class="btn" data-act="closeModal">Cancel</button></div>`);
+}
+function routeModal(id){
+  const a=S.autos.find(x=>x.id===id)||{mode:'review',privacy:'private',dailyLimit:3,gapMinutes:60,windowStart:10,windowEnd:22,categoryId:'22',backfill:true,recursive:true};
+  if(!S.libs.length||!S.conns.length)return toast('Add a channel and a library first');
+  const opt=(arr,v,k,l)=>arr.map(x=>`<option value="${x[k]}" ${x[k]===v?'selected':''}>${esc(x[l])}</option>`).join('');
+  openModal(`<h2>${id?'Edit':'New'} route</h2><input type="hidden" id="rId" value="${id||''}">
+  <div class="f"><label>Route name</label><input id="rName" value="${esc(a.name||'')}" placeholder="e.g. Walkthroughs → Nisha Homes main"></div>
+  <div class="two"><div class="f"><label>From library</label><select id="rLib">${opt(S.libs,a.libraryId,'id','name')}</select></div>
+  <div class="f"><label>To channel</label><select id="rChan">${opt(S.conns,a.connectionId,'id','title')}</select></div></div>
+  <div class="two"><div class="f"><label>Publishing</label><select id="rMode"><option value="review" ${a.mode==='review'?'selected':''}>Review AI titles first</option><option value="auto" ${a.mode==='auto'?'selected':''}>Fully automatic</option></select></div>
+  <div class="f"><label>Visibility</label><select id="rPriv">${['private','unlisted','public'].map(p=>`<option ${a.privacy===p?'selected':''}>${p}</option>`).join('')}</select></div></div>
+  <div class="two"><div class="f"><label>Uploads per day</label><input id="rDaily" type="number" min="1" max="50" value="${a.dailyLimit}"></div>
+  <div class="f"><label>Min gap (minutes)</label><input id="rGap" type="number" min="0" value="${a.gapMinutes}"></div></div>
+  <div class="two"><div class="f"><label>Window start (IST hour)</label><input id="rWs" type="number" min="0" max="23" value="${a.windowStart}"></div>
+  <div class="f"><label>Window end (IST hour)</label><input id="rWe" type="number" min="1" max="24" value="${a.windowEnd}"></div></div>
+  <div class="two"><div class="f"><label>YouTube category</label><select id="rCat">${Object.entries(CATS).map(([k,v])=>`<option value="${k}" ${String(a.categoryId)===k?'selected':''}>${v}</option>`).join('')}</select></div>
+  <div class="f"><label>Output language</label><input id="rLang" value="${esc(a.language||'')}" placeholder="blank = same as the video"></div></div>
+  <div class="f"><label>Channel notes for the AI (niche, tone, audience)</label><textarea id="rNotes" placeholder="e.g. Real-estate advisory in Delhi NCR. Friendly, trustworthy tone. Audience: home buyers &amp; investors.">${esc(a.notes||'')}</textarea></div>
+  <div class="f"><label>Default tags (comma separated)</label><input id="rTags" value="${esc(a.defaultTags||'')}"></div>
+  <div class="f"><label>Description footer (added to every video)</label><textarea id="rSig" placeholder="📞 7303515710 · 🌐 nishahomes.com">${esc(a.signature||'')}</textarea></div>
+  <label class="chk"><input type="checkbox" id="rBack" ${a.backfill?'checked':''}> Also upload videos already in the folder (off = only new ones)</label>
+  <label class="chk"><input type="checkbox" id="rRec" ${a.recursive?'checked':''}> Include sub-folders</label>
+  <label class="chk"><input type="checkbox" id="rKids" ${a.madeForKids?'checked':''}> Made for kids</label>
+  <div class="row" style="margin-top:14px"><button class="btn pri" data-act="saveRoute">Save route</button><button class="btn" data-act="closeModal">Cancel</button></div>`);
+}
+
+/* ---------- actions ---------- */
+const v=id=>document.getElementById(id).value;
+const H={
+  tab(d){S.tab=d.t;document.querySelectorAll('#tabs button').forEach(b=>b.classList.toggle('on',b.dataset.t===d.t));
+    document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('on',t.id==='tab-'+d.t));
+    if(d.t==='queue')loadQueue();if(d.t==='libs')loadLibs();if(d.t==='channels')loadConns()},
+  connect(){location.href='/api/yt/oauth/start'},
+  async rmConn(d){if(!confirm('Remove this channel?'))return;try{await api('/api/yt/connections/'+d.id,null,'DELETE');toast('Removed');loadConns();loadOv()}catch(e){toast(e.message)}},
+  async addLib(){try{await api('/api/yt/libraries',{name:v('lName'),folderUrl:v('lUrl'),connectionId:v('lConn')});toast('Library added');$('#lUrl').value='';$('#lName').value='';loadLibs()}catch(e){toast(e.message)}},
+  async scanLib(d){toast('Scanning folder…');try{const j=await api(`/api/yt/libraries/${d.id}/scan`);toast(`${j.count} video(s) found`+(j.sample.length?` · e.g. ${j.sample[0]}`:''))}catch(e){toast(e.message)}},
+  async rmLib(d){if(!confirm('Remove this library?'))return;try{await api('/api/yt/libraries/'+d.id,null,'DELETE');loadLibs()}catch(e){toast(e.message)}},
+  newRoute(){routeModal()},editRoute(d){routeModal(d.id)},
+  async saveRoute(){try{await api('/api/yt/automations',{id:v('rId')||undefined,name:v('rName'),libraryId:v('rLib'),connectionId:v('rChan'),mode:v('rMode'),privacy:v('rPriv'),
+    dailyLimit:v('rDaily'),gapMinutes:v('rGap'),windowStart:v('rWs'),windowEnd:v('rWe'),categoryId:v('rCat'),language:v('rLang'),notes:v('rNotes'),defaultTags:v('rTags'),signature:v('rSig'),
+    backfill:document.getElementById('rBack').checked,recursive:document.getElementById('rRec').checked,madeForKids:document.getElementById('rKids').checked});
+    closeModal();toast('Route saved');loadAutos()}catch(e){toast(e.message)}},
+  async toggleRoute(d){await api(`/api/yt/automations/${d.id}/toggle`,{});loadAutos()},
+  async syncRoute(d){await api(`/api/yt/automations/${d.id}/sync`,{});toast('Sync requested - new videos appear within a minute')},
+  async rmRoute(d){if(!confirm('Delete this route and its unpublished queue?'))return;await api('/api/yt/automations/'+d.id,null,'DELETE');loadAutos();loadOv()},
+  qStatus(d){S.qStatus=d.s;loadQueue()},
+  qEdit(d){editModal(d.id)},
+  async qSave(d){try{await api(`/api/yt/queue/${d.id}/update`,{title:v('eTitle'),description:v('eDesc'),tags:v('eTags')});closeModal();toast('Saved');loadQueue()}catch(e){toast(e.message)}},
+  async qSaveApprove(d){try{await api(`/api/yt/queue/${d.id}/save-approve`,{title:v('eTitle'),description:v('eDesc'),tags:v('eTags')});closeModal();toast('Approved');loadQueue();loadOv()}catch(e){toast(e.message)}},
+  async qApprove(d){try{await api(`/api/yt/queue/${d.id}/approve`,{});loadQueue();loadOv()}catch(e){toast(e.message)}},
+  async qRegen(d){try{await api(`/api/yt/queue/${d.id}/regenerate`,{});toast('AI will write a new version');loadQueue()}catch(e){toast(e.message)}},
+  async qSkip(d){try{await api(`/api/yt/queue/${d.id}/skip`,{});loadQueue();loadOv()}catch(e){toast(e.message)}},
+  async qRetry(d){try{await api(`/api/yt/queue/${d.id}/retry`,{});loadQueue()}catch(e){toast(e.message)}},
+  async approveAll(){try{const j=await api('/api/yt/queue/approve-all',{automationId:S.qRoute});toast(j.approved+' approved');loadQueue();loadOv()}catch(e){toast(e.message)}},
+  closeModal
+};
+document.addEventListener('click',e=>{const b=e.target.closest('[data-act]');if(b&&H[b.dataset.act])H[b.dataset.act](b.dataset)});
+$('#qRoute').addEventListener('change',e=>{S.qRoute=e.target.value;loadQueue()});
+
+/* ---------- boot ---------- */
+(async()=>{
+  const p=new URLSearchParams(location.search);
+  if(p.get('connected'))toast('Connected: '+p.get('connected'));
+  if(p.get('err'))toast('⚠ '+p.get('err'));
+  if(p.size)history.replaceState({},'','/yt-studio');
+  await Promise.all([loadConns(),loadLibs(),loadAutos(),loadOv()]).catch(e=>toast(e.message));
+  await loadQueue().catch(()=>{});
+  setInterval(()=>{if(!document.hidden)refresh()},8000);
+})();
+</script>
+</body>
+</html>
