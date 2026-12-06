@@ -541,6 +541,80 @@ body {
 }
 .chat-body::-webkit-scrollbar-track, .conv-list::-webkit-scrollbar-track { background: transparent; }
 
+.topbar-actions { display: flex; align-items: center; gap: 12px; }
+.logs-btn {
+  display: flex; align-items: center; gap: 8px;
+  padding: 8px 16px; border-radius: var(--radius-pill);
+  background: linear-gradient(135deg, var(--accent), var(--accent-light));
+  border: none; color: #fff; font-size: 12px; font-weight: 700;
+  cursor: pointer; font-family: inherit; box-shadow: 0 3px 10px var(--accent-glow);
+  transition: var(--transition);
+}
+.logs-btn:hover { transform: translateY(-1px); box-shadow: 0 6px 16px var(--accent-glow); }
+.logs-btn svg { width: 14px; height: 14px; }
+
+.modal-back {
+  position: fixed; inset: 0; background: rgba(30,34,53,0.55);
+  display: none; align-items: center; justify-content: center;
+  z-index: 100; padding: 20px; backdrop-filter: blur(3px);
+}
+.modal-back.show { display: flex; }
+.logs-modal {
+  background: #fff; width: min(1000px, 100%); height: min(88vh, 780px);
+  border-radius: 18px; display: flex; flex-direction: column;
+  overflow: hidden; box-shadow: var(--sh-lg);
+}
+.logs-head {
+  padding: 16px 22px; display: flex; align-items: center; justify-content: space-between;
+  background: linear-gradient(135deg, var(--primary), var(--primary-deep)); color: #fff;
+}
+.logs-head h2 { font-size: 15px; font-weight: 700; }
+.logs-head span { font-size: 11.5px; color: var(--text-faint); display: block; margin-top: 2px; font-weight: 500; }
+.logs-close {
+  background: rgba(255,255,255,0.1); border: none; color: #fff;
+  width: 32px; height: 32px; border-radius: 10px; font-size: 18px; cursor: pointer;
+}
+.logs-tools { padding: 14px 22px; display: flex; gap: 10px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+.logs-tools input, .logs-tools select {
+  padding: 10px 14px; border-radius: var(--radius-pill); border: 1.5px solid var(--border);
+  background: var(--bg); font-size: 13px; font-family: inherit; outline: none; color: var(--text);
+}
+.logs-tools input { flex: 1; min-width: 200px; }
+.logs-tools input:focus, .logs-tools select:focus { border-color: var(--accent); box-shadow: 0 0 0 4px var(--accent-glow); background: #fff; }
+.logs-refresh {
+  padding: 10px 18px; border-radius: var(--radius-pill); border: 1.5px solid var(--border);
+  background: #fff; font-weight: 700; font-size: 12.5px; cursor: pointer; color: var(--primary); font-family: inherit;
+}
+.logs-refresh:hover { border-color: var(--accent); color: var(--accent); }
+.logs-summary { padding: 10px 22px; font-size: 11.5px; color: var(--text-soft); font-weight: 600; border-bottom: 1px solid var(--border); }
+.logs-list { flex: 1; overflow-y: auto; padding: 10px 14px 16px; }
+.log-row {
+  border: 1px solid var(--border); border-radius: 12px; padding: 11px 14px;
+  margin-bottom: 8px; cursor: pointer; transition: var(--transition); background: #fff;
+}
+.log-row:hover { border-color: var(--accent); box-shadow: var(--sh-sm); }
+.log-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+.log-who { font-size: 13.5px; font-weight: 700; color: var(--primary); }
+.log-who small { font-weight: 500; color: var(--text-soft); margin-left: 6px; font-size: 11.5px; }
+.log-time { font-size: 11px; color: var(--text-soft); font-weight: 500; }
+.log-text { font-size: 12.5px; color: var(--text); margin-top: 6px; line-height: 1.45; word-break: break-word; }
+.log-meta { display: flex; gap: 8px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
+.pill { font-size: 10px; font-weight: 800; text-transform: uppercase; padding: 3px 9px; border-radius: var(--radius-pill); letter-spacing: 0.3px; }
+.pill.good { background: rgba(16,185,129,0.12); color: var(--success); }
+.pill.warn { background: rgba(245,158,11,0.14); color: #B45309; }
+.pill.bad  { background: rgba(239,68,68,0.12); color: var(--hot); }
+.pill.info { background: rgba(59,130,246,0.12); color: var(--info); }
+.pill.type { background: rgba(45,49,66,0.07); color: var(--text-soft); }
+.log-reason { font-size: 11.8px; color: var(--text-soft); }
+.log-detail { display: none; margin-top: 10px; border-top: 1px dashed var(--border); padding-top: 10px; }
+.log-row.open .log-detail { display: block; }
+.log-detail pre {
+  background: #1e2235; color: #d7dbe8; padding: 12px; border-radius: 10px;
+  font-size: 11.5px; max-height: 260px; overflow: auto; white-space: pre-wrap; word-break: break-all;
+}
+.log-reply { background: var(--bg); border-radius: 10px; padding: 10px 12px; font-size: 12.3px; margin-bottom: 8px; white-space: pre-wrap; }
+.logs-empty { text-align: center; padding: 50px 20px; color: var(--text-soft); font-size: 13px; }
+
 @media (max-width: 760px) {
   .conv-panel { width: 100%; min-width: 0; display: var(--conv-display, flex); }
   .chat-panel { display: var(--chat-display, none); }
@@ -559,9 +633,15 @@ body {
       <span>AI Inbox</span>
     </div>
   </div>
-  <div class="status-pill">
-    <span class="live-dot"></span>
-    <span id="statusText">Live</span>
+  <div class="topbar-actions">
+    <button class="logs-btn" id="openLogsBtn" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h8"/></svg>
+      Webhook Logs
+    </button>
+    <div class="status-pill">
+      <span class="live-dot"></span>
+      <span id="statusText">Live</span>
+    </div>
   </div>
 </div>
 
@@ -617,6 +697,42 @@ body {
     </div>
   </div>
 
+</div>
+
+<!-- PravaahAI webhook logs modal -->
+<div class="modal-back" id="logsModal">
+  <div class="logs-modal">
+    <div class="logs-head">
+      <div>
+        <h2>PravaahAI Webhook Logs</h2>
+        <span>Last 2 days · search by number or name</span>
+      </div>
+      <button class="logs-close" id="logsClose" type="button">×</button>
+    </div>
+    <div class="logs-tools">
+      <input type="text" id="logsSearch" placeholder="Search number (e.g. 9876543210) or name…">
+      <select id="logsFilter">
+        <option value="all">All messages</option>
+        <option value="problems">⚠ Not replied / problems</option>
+        <option value="ai_replied">AI replied</option>
+        <option value="welcome_sent">Welcome sent (new lead)</option>
+        <option value="after_hours_reply">After-hours reply</option>
+        <option value="ai_fallback_reply">Generic reply (AI failed)</option>
+        <option value="ai_disabled">AI disabled (DAI)</option>
+        <option value="not_interested">Not interested</option>
+        <option value="opted_out">Opt-out</option>
+        <option value="blocked">Blocked number</option>
+        <option value="invalid_number">Invalid number</option>
+        <option value="duplicate_ignored">Duplicate delivery</option>
+        <option value="rejected_bad_signature">Bad signature</option>
+        <option value="skipped">Skipped</option>
+        <option value="error">Errors</option>
+      </select>
+      <button class="logs-refresh" id="logsRefresh" type="button">↻ Refresh</button>
+    </div>
+    <div class="logs-summary" id="logsSummary">—</div>
+    <div class="logs-list" id="logsList"></div>
+  </div>
 </div>
 
 <script>
@@ -1004,6 +1120,120 @@ els.chatBody.addEventListener('click', (e) => {
     bubble.dataset.expanded = 'true';
   }
 });
+
+// ---------------- PravaahAI webhook logs ----------------
+const OUTCOME_META = {
+  ai_replied:              ['AI replied', 'good'],
+  welcome_sent:            ['Welcome sent + call queued', 'good'],
+  after_hours_reply:       ['After-hours reply', 'good'],
+  ai_fallback_reply:       ['Generic reply (AI failed)', 'warn'],
+  lead_saved:              ['Saved - no reply', 'warn'],
+  lead_exists:             ['Lead found - no reply', 'warn'],
+  received:                ['Received only', 'warn'],
+  ai_disabled:             ['AI disabled (DAI)', 'info'],
+  not_interested:          ['Not interested', 'info'],
+  opted_out:               ['Opt-out (deleted)', 'info'],
+  duplicate_ignored:       ['Duplicate delivery', 'info'],
+  blocked:                 ['Blocked number', 'bad'],
+  invalid_number:          ['Invalid number', 'bad'],
+  rejected_bad_signature:  ['Bad signature', 'bad'],
+  skipped:                 ['Skipped', 'bad'],
+  error:                   ['Error', 'bad']
+};
+
+const logsEls = {
+  modal: document.getElementById('logsModal'),
+  open: document.getElementById('openLogsBtn'),
+  close: document.getElementById('logsClose'),
+  search: document.getElementById('logsSearch'),
+  filter: document.getElementById('logsFilter'),
+  refresh: document.getElementById('logsRefresh'),
+  summary: document.getElementById('logsSummary'),
+  list: document.getElementById('logsList')
+};
+let logsSearchTimer = null;
+
+function openLogs() {
+  logsEls.modal.classList.add('show');
+  loadLogs();
+}
+function closeLogs() { logsEls.modal.classList.remove('show'); }
+
+async function loadLogs() {
+  logsEls.list.innerHTML = '<div class="logs-empty">Loading…</div>';
+  const q = encodeURIComponent(logsEls.search.value.trim());
+  const outcome = encodeURIComponent(logsEls.filter.value);
+  try {
+    const res = await fetch(`/api/inbox/pravaah-logs?q=${q}&outcome=${outcome}`, { cache: 'no-store' });
+    const json = await res.json();
+    if (!json.success) {
+      logsEls.list.innerHTML = `<div class="logs-empty">${escapeHtml(json.message || 'Could not load logs')}</div>`;
+      return;
+    }
+    const c = json.counts || {};
+    const good = (c.ai_replied || 0) + (c.welcome_sent || 0) + (c.after_hours_reply || 0);
+    logsEls.summary.textContent =
+      `Showing ${json.count} of ${json.total} webhook(s) in last 2 days · ${good} replied · ${json.total - good} not replied / other`;
+
+    if (!json.data.length) {
+      logsEls.list.innerHTML = '<div class="logs-empty">No webhook logs found for this search.</div>';
+      return;
+    }
+
+    logsEls.list.innerHTML = json.data.map(l => {
+      const meta = OUTCOME_META[l.outcome] || [l.outcome, 'info'];
+      return `
+      <div class="log-row" data-id="${l.id}">
+        <div class="log-top">
+          <div class="log-who">+${escapeHtml(l.phone || '—')}<small>${escapeHtml(l.name || 'No name')}</small></div>
+          <div class="log-time">${escapeHtml(l.at)}</div>
+        </div>
+        <div class="log-text">${escapeHtml(l.text || '(no text)')}</div>
+        <div class="log-meta">
+          <span class="pill ${meta[1]}">${escapeHtml(meta[0])}</span>
+          <span class="pill type">${escapeHtml(l.msgType || 'text')}</span>
+          ${l.signatureOk ? '' : '<span class="pill bad">sig failed</span>'}
+          <span class="log-reason">${escapeHtml(l.reason || '')}</span>
+        </div>
+        <div class="log-detail"></div>
+      </div>`;
+    }).join('');
+  } catch (e) {
+    logsEls.list.innerHTML = '<div class="logs-empty">Network error - try Refresh.</div>';
+  }
+}
+
+logsEls.list.addEventListener('click', async (e) => {
+  const row = e.target.closest('.log-row');
+  if (!row) return;
+  const detail = row.querySelector('.log-detail');
+  if (row.classList.contains('open')) { row.classList.remove('open'); return; }
+  row.classList.add('open');
+  if (detail.dataset.loaded) return;
+  detail.innerHTML = '<div class="log-reason">Loading raw payload…</div>';
+  try {
+    const res = await fetch(`/api/inbox/pravaah-logs/${row.dataset.id}`, { cache: 'no-store' });
+    const json = await res.json();
+    if (!json.success) { detail.innerHTML = `<div class="log-reason">${escapeHtml(json.message || 'Not available')}</div>`; return; }
+    detail.innerHTML =
+      (json.reply ? `<div class="log-reply"><b>Bot reply:</b>\n${escapeHtml(json.reply)}</div>` : '') +
+      `<pre>${escapeHtml(json.raw || '')}</pre>`;
+    detail.dataset.loaded = '1';
+  } catch (err) {
+    detail.innerHTML = '<div class="log-reason">Could not load payload.</div>';
+  }
+});
+
+logsEls.open.addEventListener('click', openLogs);
+logsEls.close.addEventListener('click', closeLogs);
+logsEls.modal.addEventListener('click', (e) => { if (e.target === logsEls.modal) closeLogs(); });
+logsEls.refresh.addEventListener('click', loadLogs);
+logsEls.filter.addEventListener('change', loadLogs);
+logsEls.search.addEventListener('input', () => {
+  clearTimeout(logsSearchTimer);
+  logsSearchTimer = setTimeout(loadLogs, 350);
+});
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeLogs(); });
 
 // ---------------- Init ----------------
 fetchLeads();

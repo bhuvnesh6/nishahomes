@@ -9844,16 +9844,19 @@ def handle_incoming_wa_message(sender_phone, sender_name, user_text, recipient_p
     try:
         phone = normalize_number(sender_phone)
         if not phone:
+            wa_log("skipped", "Empty phone number in webhook")
             return
 
         # Blocked numbers: no lead, no chat, no AI reply, nothing stored
         if is_number_blocked(phone):
             print(f"[wa-ai] ignoring message from BLOCKED number {phone}")
+            wa_log("blocked", "Number is in the blocklist - no lead, no reply")
             return
 
         # Malformed numbers must never create leads (that was the duplicate-flood bug)
         if not phone_last10(phone):
             print(f"[wa-ai] ignoring message from INVALID number {phone}")
+            wa_log("invalid_number", f"'{phone}' is not a valid 10-digit Indian mobile (6-9 start) - not saved")
             return
 
         phone = normalize_phone_91(phone)
@@ -9870,6 +9873,7 @@ def handle_incoming_wa_message(sender_phone, sender_name, user_text, recipient_p
         if is_followup_optout_message(user_text):
             print(f"[wa-ai] OPT-OUT ({detect_optout_level(user_text)}) from {phone} - purged, NO reply sent: {user_text!r}")
             purge_optout_number(phone, user_text, "whatsapp-ai")
+            wa_log("opted_out", f"Customer said stop/spam/wrong number: {str(user_text)[:80]}")
             return
 
         is_new_lead = False
@@ -9877,7 +9881,12 @@ def handle_incoming_wa_message(sender_phone, sender_name, user_text, recipient_p
         if not lead_doc:
             coll_name, lead_doc = create_wa_lead(phone, sender_name, user_text)
             is_new_lead = True
+        elif getattr(_wa_ctx, "new_lead_id", None) == str(lead_doc["_id"]):
+            is_new_lead = True   # created a moment ago by wa_inbound_worker (save-first step)
         lead_id = lead_doc["_id"]
+        wa_log("lead_saved" if is_new_lead else "lead_exists",
+               "New lead" if is_new_lead else "Lead already in CRM",
+               leadId=str(lead_id), collection=coll_name)
 
         save_chat_message(lead_id, phone, "user", user_text)
 
@@ -9900,20 +9909,24 @@ def handle_incoming_wa_message(sender_phone, sender_name, user_text, recipient_p
         if detect_optout_level(user_text) == "soft":
             mark_followup_opt_out(coll_name, lead_id, user_text)
             print(f"[wa-ai] {phone} said not interested - auto messages stopped: {user_text!r}")
+            wa_log("not_interested", f"Said not interested - auto messages stopped: {str(user_text)[:80]}")
             return
 
         if is_ai_disabled_for_phone(phone):
             print(f"[wa-ai] AI disabled for {phone} — message stored, no auto-reply")
+            wa_log("ai_disabled", "AI is disabled for this lead (DAI list) - message saved, no auto-reply")
             return
 
         # ---- brand-new lead: welcome message + AI call in 1-3 min (no normal AI chat reply) ----
         if is_new_lead:
             send_new_lead_welcome_and_queue_call(coll_name, lead_id, phone, recipient_phone_id)
+            wa_log("welcome_sent", "New lead: welcome message sent, AI call queued (1-3 min)")
             return
 
         # ---- outside business hours: no AI, just the static "team will contact you" message ----
         if not is_within_business_hours():
             send_after_hours_reply(coll_name, lead_id, phone, recipient_phone_id)
+            wa_log("after_hours_reply", "Outside business hours - static 'team will contact you' reply (max once per 8h)")
             return
 
         lead_doc = db[coll_name].find_one({"_id": lead_id})
@@ -10052,9 +10065,10 @@ def handle_incoming_wa_message(sender_phone, sender_name, user_text, recipient_p
                 except Exception as text_err:
                     print(f"[wa-ai] fallback text send also failed: {text_err}")
 
-    except Exception:
+    except Exception as _hx:
         import traceback
         traceback.print_exc()
+        wa_log("error", f"{type(_hx).__name__}: {_hx}")
 
 # ---------------------------------------------------------------------
 # UPDATED WEBHOOK — dispatches inbound text messages to the AI agent
@@ -10072,6 +10086,119 @@ try:
     wa_webhook_events_collection.create_index("at", expireAfterSeconds=3 * 24 * 3600)
 except Exception as _wev_err:
     print(f"[startup] waWebhookEvents index warning: {_wev_err}")
+
+
+# ---------------------------------------------------------------------
+# PRAVAAHAI WEBHOOK LOGS - last 2 days only (Mongo TTL deletes older ones)
+# ---------------------------------------------------------------------
+wa_webhook_logs_collection = db["waWebhookLogs"]
+WA_WEBHOOK_LOG_KEEP_SECONDS = 2 * 24 * 3600
+WA_LOG_GOOD_OUTCOMES = ("ai_replied", "welcome_sent", "after_hours_reply")
+try:
+    wa_webhook_logs_collection.create_index("receivedAt", expireAfterSeconds=WA_WEBHOOK_LOG_KEEP_SECONDS)
+    wa_webhook_logs_collection.create_index("phone")
+    wa_webhook_logs_collection.create_index("outcome")
+except Exception as _wlog_err:
+    print(f"[startup] waWebhookLogs index warning: {_wlog_err}")
+
+_wa_ctx = threading.local()   # lets handle_incoming_wa_message() write to the right log row
+
+
+def wa_log_create(body, sig_ok):
+    """One log row per inbound webhook. Returns its _id (or None - never raises)."""
+    try:
+        body = body if isinstance(body, dict) else {}
+        msg = body.get("message") if isinstance(body.get("message"), dict) else {}
+        digits = re.sub(r"\D", "", str(body.get("from") or ""))
+        try:
+            raw_json = json.dumps(body, default=str, ensure_ascii=False)[:6000]
+        except Exception:
+            raw_json = str(body)[:6000]
+        now = datetime.utcnow()
+        return wa_webhook_logs_collection.insert_one({
+            "receivedAt": now, "updatedAt": now,
+            "event": body.get("event"),
+            "eventId": body.get("event_id") or msg.get("id"),
+            "phone": digits,
+            "phone10": digits[-10:] if digits else "",
+            "name": str(body.get("contact_name") or ""),
+            "msgType": msg.get("type"),
+            "text": str(msg.get("text") or "")[:500],
+            "signatureOk": bool(sig_ok),
+            "outcome": "received",
+            "reason": "",
+            "raw": raw_json,
+        }).inserted_id
+    except Exception as e:
+        print(f"[wa-log] create failed: {e}")
+        return None
+
+
+def wa_log_update(log_id, outcome, reason="", **extra):
+    if not log_id:
+        return
+    try:
+        fields = {"outcome": outcome, "reason": str(reason or "")[:300], "updatedAt": datetime.utcnow()}
+        fields.update(extra)
+        wa_webhook_logs_collection.update_one({"_id": log_id}, {"$set": fields})
+    except Exception as e:
+        print(f"[wa-log] update failed: {e}")
+
+
+def wa_log(outcome, reason="", **extra):
+    """Used inside handle_incoming_wa_message (same thread as wa_inbound_worker)."""
+    wa_log_update(getattr(_wa_ctx, "log_id", None), outcome, reason, **extra)
+
+
+def wa_inbound_worker(log_id, sender_phone, sender_name, user_text, msg_type, recipient_phone_id):
+    """Background thread for every inbound PravaahAI message.
+    STEP 1: save number + name in the DB (if not already there).
+    STEP 2: run the normal AI reply flow.
+    STEP 3: write the final outcome to the webhook log."""
+    _wa_ctx.log_id = log_id
+    _wa_ctx.new_lead_id = None
+    try:
+        digits = normalize_number(sender_phone)
+        can_save = (bool(digits) and bool(phone_last10(digits))
+                    and not is_number_blocked(digits)
+                    and not is_followup_optout_message(user_text))
+
+        # ---- STEP 1: SAVE FIRST ----
+        if can_save:
+            phone91 = normalize_phone_91(digits)
+            coll, doc = find_wa_lead_by_phone(phone91)
+            if doc:
+                if sender_name and not doc.get("Lead Name"):
+                    db[coll].update_one({"_id": doc["_id"]}, {"$set": {"Lead Name": sender_name}})
+                wa_log("lead_exists", "Lead already in CRM", leadId=str(doc["_id"]), collection=coll)
+            else:
+                coll, doc = create_wa_lead(phone91, sender_name, user_text)
+                _wa_ctx.new_lead_id = str(doc["_id"])
+                wa_log("lead_saved", "New lead created from webhook", leadId=str(doc["_id"]), collection=coll)
+
+        # ---- STEP 2: REPLY ----
+        handle_incoming_wa_message(sender_phone, sender_name, user_text, recipient_phone_id)
+
+        # ---- STEP 3: FINAL OUTCOME ----
+        if log_id:
+            cur = wa_webhook_logs_collection.find_one(
+                {"_id": log_id}, {"outcome": 1, "leadId": 1, "collection": 1}) or {}
+            if cur.get("outcome") in ("received", "lead_saved", "lead_exists"):
+                reply = ""
+                try:
+                    if cur.get("leadId") and cur.get("collection") in LEAD_COLLECTIONS_ALL:
+                        ld = db[cur["collection"]].find_one({"_id": ObjectId(cur["leadId"])}, {"AIreply": 1}) or {}
+                        reply = str(ld.get("AIreply") or "")
+                except Exception:
+                    reply = ""
+                if reply.startswith("Thanks for reaching out! Our team will get back to you shortly."):
+                    wa_log("ai_fallback_reply", "AI agent failed - generic reply was sent", replyPreview=reply[:300])
+                else:
+                    wa_log("ai_replied", "", replyPreview=reply[:300])
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        wa_log("error", f"{type(e).__name__}: {e}")
 
 
 def _verify_pravaah_signature(raw_body, ts, sig):
@@ -10103,14 +10230,19 @@ def nishahomes_ai_webhook():
     try:
         raw_body = request.get_data() or b""
 
+        log_id = None
+        body = request.get_json(silent=True, force=True) or {}
+
         if not _verify_pravaah_signature(
                 raw_body,
                 request.headers.get("X-PravaahAI-Timestamp", ""),
                 request.headers.get("X-PravaahAI-Signature", "")):
             print("[wa-webhook] REJECTED - bad signature")
+            if isinstance(body, dict) and body.get("event") == "message.received":
+                _bad_id = wa_log_create(body, False)
+                wa_log_update(_bad_id, "rejected_bad_signature",
+                              "Signature check FAILED - message was NOT processed. Check WEBHOOK_SIGNING_SECRET in .env")
             return jsonify({"success": False, "message": "Bad signature"}), 401
-
-        body = request.get_json(silent=True, force=True) or {}
 
         now = datetime.utcnow()
         _store_webhook_payload({
@@ -10127,6 +10259,7 @@ def nishahomes_ai_webhook():
             return jsonify({"success": True}), 200
 
         msg = body.get("message") or {}
+        log_id = wa_log_create(body, True)
 
         # duplicate protection (event_id == WhatsApp message id)
         event_id = body.get("event_id") or msg.get("id")
@@ -10135,6 +10268,7 @@ def nishahomes_ai_webhook():
                 wa_webhook_events_collection.insert_one({"eventId": event_id, "at": now})
             except DuplicateKeyError:
                 print(f"[wa-webhook] duplicate event {event_id} ignored")
+                wa_log_update(log_id, "duplicate_ignored", "Same event_id was already received (provider retry)")
                 return jsonify({"success": True, "duplicate": True}), 200
 
         msg_type = msg.get("type")
@@ -10144,22 +10278,107 @@ def nishahomes_ai_webhook():
         # message.text = the text OR the caption OR the tapped button title
         text = str(msg.get("text") or "").strip()
 
-        if sender_phone and text:
+        if not sender_phone:
+            print("[wa-webhook] message ignored - no 'from' number in payload")
+            wa_log_update(log_id, "skipped", "No 'from' number in webhook payload")
+        elif str(msg_type or "").lower() == "reaction":
+            wa_log_update(log_id, "skipped", "Emoji reaction - nothing to reply to")
+        else:
+            # image / voice / sticker / document with no caption: STILL save the lead and reply
+            if not text:
+                text = f"[Customer sent a {msg_type or 'non-text'} message]"
             threading.Thread(
-                target=handle_incoming_wa_message,
-                args=(sender_phone, sender_name, text, recipient_phone_id),
+                target=wa_inbound_worker,
+                args=(log_id, sender_phone, sender_name, text, msg_type, recipient_phone_id),
                 daemon=True,
                 name="wa-ai-handler"
             ).start()
-        else:
-            print(f"[wa-webhook] message ignored (type={msg_type!r}, has_sender={bool(sender_phone)}, has_text={bool(text)})")
 
-    except Exception:
+    except Exception as _wh_err:
         import traceback
         traceback.print_exc()
+        wa_log_update(locals().get("log_id"), "error", f"Webhook crashed before processing: {_wh_err}")
         return jsonify({"success": False}), 200   # never trigger a retry storm
 
     return jsonify({"success": True}), 200
+
+
+# =====================================================================
+# PRAVAAHAI WEBHOOK LOGS API (last 2 days, search by number)
+# =====================================================================
+@app.route("/api/inbox/pravaah-logs", methods=["GET"])
+def inbox_pravaah_logs():
+    if session.get("role") not in ("admin", "emp"):
+        return jsonify({"success": False, "message": "Staff only"}), 403
+    try:
+        q = (request.args.get("q") or "").strip()
+        outcome = (request.args.get("outcome") or "all").strip()
+        try:
+            limit = max(1, min(int(request.args.get("limit", 150)), 300))
+        except ValueError:
+            limit = 150
+
+        base = {"receivedAt": {"$gte": datetime.utcnow() - timedelta(seconds=WA_WEBHOOK_LOG_KEEP_SECONDS)}}
+        if q:
+            compact = re.sub(r"[\s+\-]", "", q)
+            if compact.isdigit():
+                base["phone"] = {"$regex": re.escape(compact)}
+            else:
+                rx = {"$regex": re.escape(q), "$options": "i"}
+                base["$or"] = [{"name": rx}, {"text": rx}]
+
+        counts = {}
+        for r in wa_webhook_logs_collection.aggregate([
+            {"$match": base}, {"$group": {"_id": "$outcome", "c": {"$sum": 1}}}
+        ]):
+            counts[r["_id"] or "received"] = r["c"]
+
+        query = dict(base)
+        if outcome == "problems":
+            query["outcome"] = {"$nin": list(WA_LOG_GOOD_OUTCOMES)}
+        elif outcome != "all":
+            query["outcome"] = outcome
+
+        docs = list(wa_webhook_logs_collection.find(query, {"raw": 0}).sort("receivedAt", -1).limit(limit))
+        data = [{
+            "id": str(d["_id"]),
+            "at": format_ist(d.get("receivedAt")),
+            "phone": d.get("phone", ""),
+            "name": d.get("name", ""),
+            "msgType": d.get("msgType") or "",
+            "text": d.get("text", ""),
+            "outcome": d.get("outcome", "received"),
+            "reason": d.get("reason", ""),
+            "signatureOk": bool(d.get("signatureOk")),
+            "replyPreview": d.get("replyPreview", ""),
+            "leadId": d.get("leadId", ""),
+        } for d in docs]
+
+        return jsonify({"success": True, "count": len(data), "total": sum(counts.values()),
+                        "counts": counts, "data": data}), 200
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({"success": False, "message": str(e)}), 500
+
+
+@app.route("/api/inbox/pravaah-logs/<log_id>", methods=["GET"])
+def inbox_pravaah_log_detail(log_id):
+    if session.get("role") not in ("admin", "emp"):
+        return jsonify({"success": False, "message": "Staff only"}), 403
+    try:
+        d = wa_webhook_logs_collection.find_one({"_id": ObjectId(log_id)})
+    except Exception:
+        return jsonify({"success": False, "message": "Invalid id"}), 400
+    if not d:
+        return jsonify({"success": False, "message": "Log expired or not found"}), 404
+    raw = d.get("raw") or ""
+    try:
+        raw = json.dumps(json.loads(raw), indent=2, ensure_ascii=False)
+    except Exception:
+        pass
+    return jsonify({"success": True, "raw": raw, "reason": d.get("reason", ""),
+                    "reply": d.get("replyPreview", "")}), 200
 
 
 # =====================================================================
@@ -16461,7 +16680,4 @@ import followup90
 followup90.register(globals())   # 90-day follow-up engine (routes + scheduler)
 
 import ytauto
-ytauto.register(globals())       # YouTube auto-publisher (routes + worker)
-
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=8000)
+ytauto.register(globals())       # Y
