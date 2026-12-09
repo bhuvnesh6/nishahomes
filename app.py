@@ -13490,8 +13490,9 @@ def is_within_ai_call_hours():
     return AI_CALL_START_HOUR <= get_ist_now().hour < AI_CALL_END_HOUR
 
 
-def ai_call_lead_is_eligible(doc, allowed_types=None):
-    """(True, "") if this lead may be auto-called, else (False, reason)."""
+def ai_call_lead_is_eligible(doc, allowed_types=None, followup=False, end_doc=None):
+    """(True, "") if this lead may be auto-called, else (False, reason).
+    followup=True -> lead was already called by AI; apply follow-up rules instead of 'already called'."""
     allowed = set(allowed_types) if allowed_types is not None else AI_CALL_ALLOWED_LEAD_TYPES
     lt = (doc.get("LeadType") or "").strip()
     if lt not in allowed:
@@ -13505,6 +13506,8 @@ def ai_call_lead_is_eligible(doc, allowed_types=None):
         return False, "lead asked not to be contacted"
     if is_ai_disabled_for_phone("91" + p10):
         return False, "AI disabled for this lead (DAI)"
+    if followup:
+        return ai_followup_skip_check(doc, end_doc)
     if doc.get("AICallCount"):
         return False, "already called by AI"
     return True, ""
@@ -13552,6 +13555,288 @@ def auto_queue_ai_call(coll_name, lead_id, source="new-lead", delay_seconds=0, a
     except Exception as e:
         print(f"[ai-call] auto_queue_ai_call failed (non-fatal): {e}")
         return False
+
+
+# =====================================================================
+# AI FOLLOW-UP CALLS (daily top-up)
+# When the call queue runs empty inside calling hours, the worker fills
+# it with follow-up leads until today's quota (dailyLimit) is reached:
+#   1) callback    - lead said "call later" / follow-up date is due
+#   2) high_score  - AI score >= minScore (retry every 3 days)
+#   3) not_picked  - call not answered / cut (retry after 1-2 days)
+# =====================================================================
+AI_FOLLOWUP_DEFAULT_ENABLED = os.getenv("AI_FOLLOWUP_DEFAULT_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+AI_FOLLOWUP_MIN_SCORE = int(os.getenv("AI_FOLLOWUP_MIN_SCORE", "50"))
+AI_FOLLOWUP_MAX_ATTEMPTS = int(os.getenv("AI_FOLLOWUP_MAX_ATTEMPTS", "6"))       # total AI calls per lead
+AI_FOLLOWUP_HUMAN_QUIET_DAYS = int(os.getenv("AI_FOLLOWUP_HUMAN_QUIET_DAYS", "3"))  # skip if a team member called within N days
+AI_FOLLOWUP_LEAD_TYPES = set(AI_CALL_ALLOWED_LEAD_TYPES) | {"unidentified"}
+AI_FOLLOWUP_SCAN_LIMIT = 20000
+
+AI_FOLLOWUP_END_PROJECTION = {
+    "_id": 0, "Number": 1, "Call Status": 1, "Customer Response": 1,
+    "Next Call Date": 1, "lastCallBy": 1, "lastCallAt": 1,
+}
+_AI_CB_OUTCOME_RE = re.compile(r"call.?back|later|resched|busy|revert|follow", re.I)
+_AI_CB_SUMMARY_RE = re.compile(
+    r"call(ed)?\s*(me\s*|him\s*|her\s*|them\s*)?(back|later|tomorrow)|callback|call back|busy|in a meeting|not a good time|ring later",
+    re.I)
+_AI_CB_RESPONSES = {"call later", "asked for callback", "will revert"}
+
+
+def get_ai_followup_settings():
+    cfg = settings_collection.find_one({"_id": "ai_calling"}) or {}
+
+    def _num(key, default, lo, hi):
+        try:
+            return max(lo, min(int(cfg.get(key)), hi))
+        except (TypeError, ValueError):
+            return default
+
+    return {
+        "enabled": bool(cfg.get("followupEnabled", AI_FOLLOWUP_DEFAULT_ENABLED)),
+        "minScore": _num("followupMinScore", AI_FOLLOWUP_MIN_SCORE, 1, 100),
+        "maxAttempts": _num("followupMaxAttempts", AI_FOLLOWUP_MAX_ATTEMPTS, 2, 30),
+    }
+
+
+def _ai_parse_date(s):
+    if not s:
+        return None
+    s = str(s).strip()[:10]
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(s, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _ai_followup_end_map(phones91, chunk=1500):
+    out = {}
+    phones91 = list(phones91)
+    for i in range(0, len(phones91), chunk):
+        for ed in db["endData"].find({"Number": {"$in": phones91[i:i + chunk]}}, AI_FOLLOWUP_END_PROJECTION):
+            out[str(ed.get("Number"))] = ed
+    return out
+
+
+def ai_followup_skip_check(doc, ed=None, max_attempts=None):
+    """(True, "") if this already-AI-called lead may get another AI call, else (False, reason)."""
+    if max_attempts is None:
+        max_attempts = get_ai_followup_settings()["maxAttempts"]
+
+    try:
+        attempts = int(doc.get("AICallCount") or 0)
+    except (TypeError, ValueError):
+        attempts = 0
+    if attempts >= max_attempts:
+        return False, f"max AI attempts ({max_attempts}) reached"
+    if str(doc.get("AICallLastOutcome") or "").strip().lower() == "not_interested":
+        return False, "lead said not interested"
+    if doc.get("SiteVisitStatus") in ("scheduled", "done"):
+        return False, "site visit already booked / done"
+
+    today_start, _, _ = get_ist_day_range_utc()
+    last_at = doc.get("AICallLastAt")
+    if isinstance(last_at, datetime) and last_at >= today_start:
+        return False, "already called by AI today"
+
+    if ed is None:
+        p10 = phone_last10(doc.get("Phone Number"))
+        ed = {}
+        if p10:
+            ed = db["endData"].find_one({"Number": "91" + p10}, AI_FOLLOWUP_END_PROJECTION) or {}
+
+    resp = str(ed.get("Customer Response") or "").strip().lower()
+    status = str(ed.get("Call Status") or "").strip().lower()
+    if resp in ("not interested", "wrong lead"):
+        return False, "customer said not interested / wrong lead"
+    if status in ("wrong number", "invalid number"):
+        return False, "wrong / invalid number"
+
+    by, at = ed.get("lastCallBy"), ed.get("lastCallAt")
+    if by and by != "AI Agent" and isinstance(at, datetime) \
+            and at >= datetime.utcnow() - timedelta(days=AI_FOLLOWUP_HUMAN_QUIET_DAYS):
+        return False, "team member called recently"
+    return True, ""
+
+
+def build_ai_followup_candidates(settings=None):
+    """Returns (candidates_sorted, counts_by_reason, skipped_reasons)."""
+    s = settings or get_ai_followup_settings()
+    today_start, _, ist_now = get_ist_day_range_utc()
+    today = ist_now.date()
+
+    active = {j.get("phone10") for j in ai_call_queue_collection.find(
+        {"status": {"$in": ["queued", "calling", "waiting_result"]}}, {"phone10": 1})}
+    tried_today = {j.get("phone10") for j in ai_call_queue_collection.find(
+        {"$or": [{"createdAt": {"$gte": today_start}}, {"startedAt": {"$gte": today_start}}],
+         "status": {"$ne": "cancelled"}}, {"phone10": 1})}
+    blocked = {d.get("key") for d in blocked_numbers_collection.find({}, {"key": 1})}
+    dai = {str(d.get("Phone Number")) for d in dai_collection.find({}, {"Phone Number": 1})}
+
+    query = {
+        "AICallCount": {"$gte": 1},
+        "LeadType": {"$in": sorted(AI_FOLLOWUP_LEAD_TYPES)},
+        "followup_optout": {"$ne": True},
+        "AICallLastAt": {"$lt": today_start},
+    }
+    proj = {"Lead Name": 1, "Name": 1, "Phone Number": 1, "AICallCount": 1, "AICallLastAt": 1,
+            "AICallLastResult": 1, "AICallLastOutcome": 1, "AICallSummary": 1, "AIScore": 1,
+            "SiteVisitStatus": 1}
+    docs = list(db["Leads"].find(query, proj).limit(AI_FOLLOWUP_SCAN_LIMIT))
+
+    skipped, seen, pre = {}, set(), []
+
+    def _skip(why):
+        skipped[why] = skipped.get(why, 0) + 1
+
+    for doc in docs:
+        p10 = phone_last10(doc.get("Phone Number"))
+        if not p10:
+            _skip("invalid phone"); continue
+        if p10 in seen or p10 in active or p10 in tried_today:
+            _skip("already queued / duplicate / tried today"); continue
+        if p10 in blocked or ("91" + p10) in dai:
+            _skip("blocked or AI disabled (DAI)"); continue
+        seen.add(p10)
+        pre.append((doc, p10))
+
+    end_map = _ai_followup_end_map("91" + p10 for _, p10 in pre)
+
+    cands = []
+    counts = {"callback": 0, "high_score": 0, "not_picked": 0}
+
+    for doc, p10 in pre:
+        ed = end_map.get("91" + p10, {})
+        ok, why = ai_followup_skip_check(doc, ed, s["maxAttempts"])
+        if not ok:
+            _skip(why); continue
+
+        next_call = _ai_parse_date(ed.get("Next Call Date"))
+        if next_call and next_call > today:
+            _skip("follow-up date is set for a later day"); continue
+
+        try:
+            attempts = int(doc.get("AICallCount") or 0)
+        except (TypeError, ValueError):
+            attempts = 0
+        try:
+            score = int(doc.get("AIScore") or 0)
+        except (TypeError, ValueError):
+            score = 0
+
+        result = str(doc.get("AICallLastResult") or "").strip().lower()
+        outcome = str(doc.get("AICallLastOutcome") or "").strip().lower()
+        summary = str(doc.get("AICallSummary") or "")
+        resp = str(ed.get("Customer Response") or "").strip().lower()
+        last_at = doc.get("AICallLastAt") if isinstance(doc.get("AICallLastAt"), datetime) else datetime.min
+
+        callback_signal = bool(
+            _AI_CB_OUTCOME_RE.search(outcome)
+            or resp in _AI_CB_RESPONSES
+            or (result == "answered" and _AI_CB_SUMMARY_RE.search(summary))
+        )
+        callback_due = callback_signal or (next_call is not None and next_call <= today)
+
+        picks = []   # (reason, gap_days, queue_priority)
+        if callback_due:
+            picks.append(("callback", 1, 2))
+        if score >= s["minScore"]:
+            picks.append(("high_score", 3, 0))
+        if result and result != "answered":
+            picks.append(("not_picked", 1 if attempts <= 2 else 2, -1))
+
+        chosen = None
+        for reason, gap, prio in picks:
+            if last_at < today_start - timedelta(days=gap - 1):   # calendar-day gap (IST)
+                chosen = (reason, prio)
+                break
+        if not chosen:
+            _skip("no follow-up reason yet / waiting for gap days"); continue
+
+        counts[chosen[0]] += 1
+        cands.append({
+            "leadId": str(doc["_id"]), "p10": p10,
+            "name": doc.get("Lead Name") or doc.get("Name") or "",
+            "reason": chosen[0], "priority": chosen[1],
+            "score": score, "attempts": attempts, "lastAt": last_at,
+        })
+
+    cands.sort(key=lambda c: (-c["priority"], -c["score"], c["attempts"], c["lastAt"]))
+    return cands, counts, skipped
+
+
+def queue_ai_followups(limit=None, dry_run=False):
+    """Puts follow-up leads into the AI call queue. limit=None -> fill today's remaining quota."""
+    s = get_ai_followup_settings()
+    daily = get_ai_daily_limit()
+    used = ai_calls_started_today()
+    queued_now = ai_call_queue_collection.count_documents({"status": "queued"})
+    need = daily - used - queued_now if limit is None else int(limit)
+
+    info = {"dailyLimit": daily, "usedToday": used, "queuedNow": queued_now, "need": max(0, need)}
+    if need <= 0 and not dry_run:
+        return {**info, "queued": 0, "eligible": 0, "byReason": {}, "skipped": {}}
+
+    cands, counts, skipped = build_ai_followup_candidates(s)
+    if dry_run:
+        return {**info, "queued": 0, "eligible": len(cands), "byReason": counts, "skipped": skipped,
+                "sample": [{"name": c["name"], "phone": c["p10"], "reason": c["reason"],
+                            "score": c["score"], "attempts": c["attempts"]} for c in cands[:15]]}
+
+    picked = cands[:max(need, 0)]
+    base = datetime.utcnow()
+    jobs = []
+    for i, c in enumerate(picked):
+        jobs.append({
+            "leadId": c["leadId"], "collection": "Leads", "name": c["name"],
+            "phone10": c["p10"], "status": "queued",
+            "autoQueued": True, "followup": True,
+            "followupReason": c["reason"], "followupScore": c["score"],
+            "followupAttempt": c["attempts"] + 1,
+            "queuedBy": f"Auto (follow-up: {c['reason']})",
+            "priority": c["priority"],
+            "allowedTypes": sorted(AI_FOLLOWUP_LEAD_TYPES),
+            "createdAt": base + timedelta(milliseconds=i), "updatedAt": base,
+        })
+    for i in range(0, len(jobs), 500):
+        ai_call_queue_collection.insert_many(jobs[i:i + 500])
+
+    print(f"[ai-followup] queued {len(jobs)} follow-up call(s) "
+          f"(eligible={len(cands)}, need={need}, by reason={counts})")
+    return {**info, "queued": len(jobs), "eligible": len(cands), "byReason": counts, "skipped": skipped}
+
+
+_ai_followup_next_try = 0.0
+
+
+def maybe_queue_ai_followups():
+    """Called by the call worker whenever the queue is empty. Throttled, never raises."""
+    global _ai_followup_next_try
+    if time.time() < _ai_followup_next_try:
+        return
+    _ai_followup_next_try = time.time() + 600
+    try:
+        if not get_ai_followup_settings()["enabled"]:
+            return
+        res = queue_ai_followups()
+        _ai_followup_next_try = time.time() + (600 if res.get("queued") else 1800)
+    except Exception:
+        import traceback
+        traceback.print_exc()
+
+
+def ai_followup_overview():
+    s = get_ai_followup_settings()
+    start_utc, _, _ = get_ist_day_range_utc()
+    return {
+        **s,
+        "queuedNow": ai_call_queue_collection.count_documents({"status": "queued", "followup": True}),
+        "calledToday": ai_call_queue_collection.count_documents({
+            "followup": True, "startedAt": {"$gte": start_utc},
+            "status": {"$in": ["calling", "waiting_result", "done", "failed"]}}),
+    }
 
 
 def _pravaah_headers():
@@ -13847,6 +14132,9 @@ def send_property_after_ai_call(coll_name, lead_doc, phone91, call, reqs):
     if not best:
         return {"status": "skipped", "reason": "no inventory matches location + budget"}
 
+    if best.get("name") and best.get("name") == lead_doc.get("AIPropertySentName"):
+        return {"status": "skipped", "reason": "same property already sent earlier"}
+
     caption = build_property_caption(best)
     banner = best.get("bannerUrl")
     if banner:
@@ -13891,7 +14179,8 @@ def process_ai_call_job(job):
             if not _chk:
                 _upd(status="skipped", error="lead no longer exists")
                 return None
-            _ok, _why = ai_call_lead_is_eligible(_chk, job.get("allowedTypes"))
+            _ok, _why = ai_call_lead_is_eligible(_chk, job.get("allowedTypes"),
+                                                 followup=bool(job.get("followup")))
             if not _ok:
                 _upd(status="skipped", error=_why)
                 return None
@@ -14022,6 +14311,7 @@ def ai_call_worker_loop():
                 sort=[("priority", -1), ("createdAt", 1)], return_document=ReturnDocument.AFTER
             )
             if not job:
+                maybe_queue_ai_followups()   # queue empty -> fill today's quota with follow-ups
                 time.sleep(15)
                 continue
 
@@ -14310,11 +14600,48 @@ def ai_calls_settings():
             return jsonify({"success": False, "message": "Invalid daily limit"}), 400
     if "autoNewLeads" in data:
         sets["autoNewLeads"] = bool(data["autoNewLeads"])
+    if "followupEnabled" in data:
+        sets["followupEnabled"] = bool(data["followupEnabled"])
+    if "followupMinScore" in data:
+        try:
+            sets["followupMinScore"] = max(1, min(int(data["followupMinScore"]), 100))
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "message": "Invalid minimum score"}), 400
+    if "followupMaxAttempts" in data:
+        try:
+            sets["followupMaxAttempts"] = max(2, min(int(data["followupMaxAttempts"]), 30))
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "message": "Invalid max attempts"}), 400
     if not sets:
         return jsonify({"success": False, "message": "Nothing to save"}), 400
     settings_collection.update_one({"_id": "ai_calling"}, {"$set": sets}, upsert=True)
     return jsonify({"success": True}), 200
 
+@app.route("/api/ai-calls/followup-run", methods=["POST"])
+def ai_calls_followup_run():
+    """Admin: preview (dryRun) or immediately queue follow-up calls.
+    Body: {"dryRun": true}  or  {"limit": 100}  (no limit = fill today's remaining quota)"""
+    if session.get("role") != "admin":
+        return jsonify({"success": False, "message": "Admin only"}), 403
+    if not PRAVAAH_API_KEY:
+        return jsonify({"success": False, "message": "PRAVAAH_API_KEY is not set in .env"}), 503
+    data = request.json or {}
+    limit = None
+    if data.get("limit") not in (None, ""):
+        try:
+            limit = max(1, min(int(data["limit"]), 2000))
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "message": "Invalid limit"}), 400
+    try:
+        res = queue_ai_followups(limit=limit, dry_run=bool(data.get("dryRun")))
+        return jsonify({"success": True, "inCallingHours": is_within_ai_call_hours(), **res}), 200
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({"success": False, "message": str(e)}), 500
+
+
+@app.route("/api/ai-calls/cancel-queued", methods=["POST"])
 
 @app.route("/api/ai-calls/cancel-queued", methods=["POST"])
 def ai_calls_cancel_queued():
@@ -14386,7 +14713,8 @@ def ai_calls_overview():
             "autoNewLeads": bool(cfg.get("autoNewLeads", AI_CALL_AUTO_ON_NEW_LEAD)),
             "current": ({"name": cur.get("name") or "Lead", "phone": cur.get("phone10"),
                          "status": cur.get("status")} if cur else None),
-            "today": today, "campaigns": camps
+            "today": today, "campaigns": camps,
+            "followup": ai_followup_overview()
         }), 200
     except Exception as e:
         import traceback
