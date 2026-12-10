@@ -10986,7 +10986,7 @@ def send_wirebase_message(to_phone, message, instance_name=None):
         return None
 
 
-def notify_employee_lead_assigned(employee_number, lead_name, lead_phone, assigned_by="Round Robin (Auto)", warm_ai=False):
+def notify_employee_lead_assigned(employee_number, lead_name, lead_phone, assigned_by="Round Robin (Auto)", warm_ai=False, warm_source="AI Caller"):
     """Best-effort WhatsApp ping (Wirebase) to the ONE employee the lead
     landed on. Runs in a background thread so a slow Wirebase call never
     delays the lead being saved. warm_ai=True -> 'Warm Lead' message."""
@@ -10998,11 +10998,11 @@ def notify_employee_lead_assigned(employee_number, lead_name, lead_phone, assign
         lead_phone_clean = normalize_phone_91(lead_phone) if lead_phone else ""
 
         if warm_ai:
-            lines = ["🔥 WARM LEAD — Warmed by AI Caller!", "", f"Name: {lead_name or 'Unknown'}"]
+            lines = [f"🔥 WARM LEAD — Warmed by {warm_source}!", "", f"Name: {lead_name or 'Unknown'}"]
             if lead_phone_clean:
                 lines.append(f"Phone: +{lead_phone_clean}")
             lines += ["",
-                      "Our AI Caller spoke to this lead and marked it WARM (interested).",
+                      f"Our {warm_source} reached this lead and marked it WARM (interested).",
                       "It has been assigned to you via Round Robin. Please follow up promptly.",
                       "", "— NishaHomes CRM"]
         else:
@@ -11186,7 +11186,7 @@ AI_WARM_REASSIGN_IF_ASSIGNED = True     # True = warm lead moves to the next RR 
 AI_WARM_ASSIGNED_BY = "AI Caller (Warm Lead)"
 
 
-def assign_warm_lead_round_robin(collection_name, lead_id):
+def assign_warm_lead_round_robin(collection_name, lead_id, assigned_by=AI_WARM_ASSIGNED_BY, source_label="AI Caller"):
     try:
         lead = db[collection_name].find_one(
             {"_id": lead_id},
@@ -11218,7 +11218,7 @@ def assign_warm_lead_round_robin(collection_name, lead_id):
 
         now = datetime.utcnow()
         history_entry = {
-            "by": AI_WARM_ASSIGNED_BY, "byNumber": None,
+            "by": assigned_by, "byNumber": None,
             "to": employee.get("Employee name"), "toNumber": employee_number, "at": now
         }
         # atomic claim: only ONE worker/thread can route this lead
@@ -11227,7 +11227,7 @@ def assign_warm_lead_round_robin(collection_name, lead_id):
             {"$set": {
                 "AssignTo": employee.get("Employee name"),
                 "AssignToNumber": employee_number,
-                "AssignedBy": AI_WARM_ASSIGNED_BY,
+                "AssignedBy": assigned_by,
                 "AssignedByNumber": None,
                 "AssignedAt": now,
                 "AIWarmAssignedAt": now
@@ -11241,8 +11241,9 @@ def assign_warm_lead_round_robin(collection_name, lead_id):
             employee_number,
             lead.get("Lead Name") or lead.get("Name") or "Unknown",
             lead.get("Phone Number"),
-            assigned_by=AI_WARM_ASSIGNED_BY,
-            warm_ai=True
+            assigned_by=assigned_by,
+            warm_ai=True,
+            warm_source=source_label
         )
         print(f"[warm-ai] lead {lead_id} -> {employee.get('Employee name')} ({employee_number})")
     except Exception:
@@ -13545,7 +13546,7 @@ def auto_queue_ai_call(coll_name, lead_id, source="new-lead", delay_seconds=0, a
             "leadId": str(lead_id), "collection": coll_name,
             "name": doc.get("Lead Name") or doc.get("Name") or "",
             "phone10": p10, "status": "queued",
-            "autoQueued": True, "queuedBy": f"Auto ({source})", "priority": 1, "priority": 1,
+            "autoQueued": True, "queuedBy": f"Auto ({source})", "priority": AI_NEW_LEAD_PRIORITY,
             "allowedTypes": sorted(allowed_types) if allowed_types is not None else None,
             "runAfter": now + timedelta(seconds=delay_seconds),
             "createdAt": now, "updatedAt": now
@@ -13635,6 +13636,8 @@ def ai_followup_skip_check(doc, ed=None, max_attempts=None):
         return False, "lead said not interested"
     if doc.get("SiteVisitStatus") in ("scheduled", "done"):
         return False, "site visit already booked / done"
+    if doc.get("AIWarmAssignedAt"):
+        return False, "already handed to team (interested)"
 
     today_start, _, _ = get_ist_day_range_utc()
     last_at = doc.get("AICallLastAt")
@@ -13655,7 +13658,7 @@ def ai_followup_skip_check(doc, ed=None, max_attempts=None):
         return False, "wrong / invalid number"
 
     by, at = ed.get("lastCallBy"), ed.get("lastCallAt")
-    if by and by != "AI Agent" and isinstance(at, datetime) \
+    if by and by not in ("AI Agent", "IVR") and isinstance(at, datetime) \
             and at >= datetime.utcnow() - timedelta(days=AI_FOLLOWUP_HUMAN_QUIET_DAYS):
         return False, "team member called recently"
     return True, ""
@@ -13683,7 +13686,7 @@ def build_ai_followup_candidates(settings=None):
     }
     proj = {"Lead Name": 1, "Name": 1, "Phone Number": 1, "AICallCount": 1, "AICallLastAt": 1,
             "AICallLastResult": 1, "AICallLastOutcome": 1, "AICallSummary": 1, "AIScore": 1,
-            "SiteVisitStatus": 1}
+            "SiteVisitStatus": 1, "AIWarmAssignedAt": 1}
     docs = list(db["Leads"].find(query, proj).limit(AI_FOLLOWUP_SCAN_LIMIT))
 
     skipped, seen, pre = {}, set(), []
@@ -13772,7 +13775,7 @@ def queue_ai_followups(limit=None, dry_run=False):
     s = get_ai_followup_settings()
     daily = get_ai_daily_limit()
     used = ai_calls_started_today()
-    queued_now = ai_call_queue_collection.count_documents({"status": "queued"})
+    queued_now = ai_call_queue_collection.count_documents({"status": "queued", "mode": {"$ne": "ivr"}})
     need = daily - used - queued_now if limit is None else int(limit)
 
     info = {"dailyLimit": daily, "usedToday": used, "queuedNow": queued_now, "need": max(0, need)}
@@ -13814,6 +13817,8 @@ _ai_followup_next_try = 0.0
 def maybe_queue_ai_followups():
     """Called by the call worker whenever the queue is empty. Throttled, never raises."""
     global _ai_followup_next_try
+    if not ai_followup_phase_open():
+        return          # IVR window (10 AM - 1 PM) or outside calling hours
     if time.time() < _ai_followup_next_try:
         return
     _ai_followup_next_try = time.time() + 600
@@ -13838,6 +13843,527 @@ def ai_followup_overview():
             "status": {"$in": ["calling", "waiting_result", "done", "failed"]}}),
     }
 
+# =====================================================================
+# IVR FOLLOW-UP AUTOMATION  (10 AM - 1 PM IST)
+# - Admin selects a lead date window (Created At from/to) + turns IVR on.
+# - Inside the IVR window the worker places IVR calls (mode=ivr) on that window's leads
+#   (not-reached / not-interested-yet only), up to ivrDailyLimit per day.
+# - IVR calls are NOT waited for: placed -> status "ivr_placed" -> results collected later.
+# - New incoming leads (priority 3) still get an AI call first, even inside the IVR window.
+# - Interested lead (IVR or AI) -> next Round Robin employee (selected ones).
+# =====================================================================
+PRAVAAH_IVR_AGENT_ID = os.getenv("PRAVAAH_IVR_AGENT_ID", "")   # agent whose IVR recording is played
+AI_IVR_START_HOUR = int(os.getenv("AI_IVR_START_HOUR", "10"))
+AI_IVR_END_HOUR = int(os.getenv("AI_IVR_END_HOUR", "13"))
+AI_FOLLOWUP_START_HOUR = int(os.getenv("AI_FOLLOWUP_START_HOUR", "13"))   # AI follow-up top-up starts here
+AI_NEW_LEAD_PRIORITY = 3                                                  # new incoming leads always go first
+IVR_DEFAULT_DAILY_LIMIT = int(os.getenv("IVR_DAILY_LIMIT", "300"))
+IVR_DEFAULT_GAP_DAYS = 3
+IVR_DEFAULT_MAX_ATTEMPTS = 3
+IVR_GAP_SECONDS = int(os.getenv("IVR_GAP_SECONDS", "20"))                 # pause between two IVR calls
+IVR_RESULT_MAX_WAIT_SEC = 15 * 60
+IVR_COLLECT_BATCH = 25
+
+
+def is_within_ivr_hours():
+    return is_within_ai_call_hours() and AI_IVR_START_HOUR <= get_ist_now().hour < AI_IVR_END_HOUR
+
+
+def ai_followup_phase_open():
+    """AI follow-up top-up only runs from 1 PM (outside the IVR window, inside calling hours)."""
+    return (is_within_ai_call_hours() and not is_within_ivr_hours()
+            and get_ist_now().hour >= AI_FOLLOWUP_START_HOUR)
+
+
+def get_ivr_settings():
+    cfg = settings_collection.find_one({"_id": "ai_calling"}) or {}
+
+    def _num(key, default, lo, hi):
+        try:
+            return max(lo, min(int(cfg.get(key)), hi))
+        except (TypeError, ValueError):
+            return default
+
+    return {
+        "enabled": bool(cfg.get("ivrEnabled", False)),
+        "from": str(cfg.get("ivrFrom") or ""),
+        "to": str(cfg.get("ivrTo") or ""),
+        "dailyLimit": _num("ivrDailyLimit", IVR_DEFAULT_DAILY_LIMIT, 1, 5000),
+        "gapDays": _num("ivrGapDays", IVR_DEFAULT_GAP_DAYS, 1, 30),
+        "maxAttempts": _num("ivrMaxAttempts", IVR_DEFAULT_MAX_ATTEMPTS, 1, 20),
+        "pausedReason": cfg.get("ivrPausedReason", ""),
+    }
+
+
+def ivr_calls_started_today():
+    start_utc, _, _ = get_ist_day_range_utc()
+    return ai_call_queue_collection.count_documents({
+        "mode": "ivr", "startedAt": {"$gte": start_utc},
+        "status": {"$in": ["calling", "ivr_placed", "done", "failed"]}
+    })
+
+
+def ai_call_shows_interest(call):
+    """True when the call result means the lead WANTS something (-> give to an employee)."""
+    outcome = str(call.get("outcome") or "").strip().lower()
+    status_after = str(call.get("lead_status_after") or "").strip().lower()
+    if outcome == "not_interested":
+        return False
+    return status_after in ("warm", "hot") or outcome in ("interested", "callback_requested")
+
+
+def ivr_skip_check(doc, ed, s, today_start):
+    """(True, "") if this lead may get an IVR call, else (False, reason)."""
+    try:
+        attempts = int(doc.get("IVRCallCount") or 0)
+    except (TypeError, ValueError):
+        attempts = 0
+    if attempts >= s["maxAttempts"]:
+        return False, f"max IVR attempts ({s['maxAttempts']}) reached"
+
+    last = doc.get("IVRCallLastAt")
+    if isinstance(last, datetime) and last >= today_start - timedelta(days=s["gapDays"] - 1):
+        return False, "IVR called recently (waiting gap days)"
+
+    ai_last = doc.get("AICallLastAt")
+    if isinstance(ai_last, datetime) and ai_last >= today_start:
+        return False, "already called by AI today"
+
+    if doc.get("WarmedByAI") or doc.get("WarmedByIVR") or doc.get("AIWarmAssignedAt"):
+        return False, "already interested / handed to team"
+    if str(doc.get("AICallLastOutcome") or "").strip().lower() == "not_interested":
+        return False, "lead said not interested"
+    if doc.get("SiteVisitStatus") in ("scheduled", "done"):
+        return False, "site visit booked or done"
+
+    resp = str(ed.get("Customer Response") or "").strip().lower()
+    status = str(ed.get("Call Status") or "").strip().lower()
+    if resp in ("not interested", "wrong lead"):
+        return False, "customer said not interested / wrong lead"
+    if status in ("wrong number", "invalid number"):
+        return False, "wrong / invalid number"
+
+    by, at = ed.get("lastCallBy"), ed.get("lastCallAt")
+    if by and by not in ("AI Agent", "IVR") and isinstance(at, datetime) \
+            and at >= datetime.utcnow() - timedelta(days=AI_FOLLOWUP_HUMAN_QUIET_DAYS):
+        return False, "team member called recently"
+    return True, ""
+
+
+def build_ivr_candidates(s):
+    """Returns (candidates, skipped_reasons). Leads come from the selected Created-At window."""
+    skipped = {}
+
+    def _skip(why):
+        skipped[why] = skipped.get(why, 0) + 1
+
+    if not s["from"] or not s["to"]:
+        return [], {"no date range selected": 1}
+    try:
+        f = datetime.strptime(s["from"], "%Y-%m-%d")
+        t = datetime.strptime(s["to"], "%Y-%m-%d").replace(hour=23, minute=59, second=59)
+    except ValueError:
+        return [], {"invalid date range": 1}
+
+    fmt = "%Y-%m-%d %H:%M:%S"
+    today_start, _, _ = get_ist_day_range_utc()
+
+    active = {j.get("phone10") for j in ai_call_queue_collection.find(
+        {"status": {"$in": ["queued", "calling", "waiting_result", "ivr_placed"]}}, {"phone10": 1})}
+    tried_today = {j.get("phone10") for j in ai_call_queue_collection.find(
+        {"$or": [{"createdAt": {"$gte": today_start}}, {"startedAt": {"$gte": today_start}}],
+         "status": {"$ne": "cancelled"}}, {"phone10": 1})}
+    blocked = {d.get("key") for d in blocked_numbers_collection.find({}, {"key": 1})}
+    dai = {str(d.get("Phone Number")) for d in dai_collection.find({}, {"Phone Number": 1})}
+
+    query = {
+        "Created At": {"$gte": f.strftime(fmt), "$lte": t.strftime(fmt)},
+        "LeadType": {"$in": sorted(AI_FOLLOWUP_LEAD_TYPES)},
+        "followup_optout": {"$ne": True},
+    }
+    proj = {"Lead Name": 1, "Name": 1, "Phone Number": 1, "IVRCallCount": 1, "IVRCallLastAt": 1,
+            "AICallLastAt": 1, "AICallLastOutcome": 1, "WarmedByAI": 1, "WarmedByIVR": 1,
+            "AIWarmAssignedAt": 1, "SiteVisitStatus": 1, "AIScore": 1}
+    docs = list(db["Leads"].find(query, proj).sort("Created At", -1).limit(AI_FOLLOWUP_SCAN_LIMIT))
+
+    seen, pre = set(), []
+    for doc in docs:
+        p10 = phone_last10(doc.get("Phone Number"))
+        if not p10:
+            _skip("invalid phone"); continue
+        if p10 in seen or p10 in active or p10 in tried_today:
+            _skip("already queued / duplicate / tried today"); continue
+        if p10 in blocked or ("91" + p10) in dai:
+            _skip("blocked or AI disabled (DAI)"); continue
+        seen.add(p10)
+        pre.append((doc, p10))
+
+    end_map = _ai_followup_end_map("91" + p10 for _, p10 in pre)
+
+    cands = []
+    for doc, p10 in pre:
+        ok, why = ivr_skip_check(doc, end_map.get("91" + p10, {}), s, today_start)
+        if not ok:
+            _skip(why); continue
+        try:
+            score = int(doc.get("AIScore") or 0)
+        except (TypeError, ValueError):
+            score = 0
+        cands.append({"leadId": str(doc["_id"]), "p10": p10, "score": score,
+                      "name": doc.get("Lead Name") or doc.get("Name") or ""})
+
+    cands.sort(key=lambda c: -c["score"])    # stable: higher AI score first, newest first inside the same score
+    return cands, skipped
+
+
+def queue_ivr_followups(limit=None, dry_run=False):
+    """Puts IVR jobs into the queue. limit=None -> fill today's remaining IVR quota."""
+    s = get_ivr_settings()
+    used = ivr_calls_started_today()
+    queued_now = ai_call_queue_collection.count_documents({"status": "queued", "mode": "ivr"})
+    need = s["dailyLimit"] - used - queued_now if limit is None else int(limit)
+    info = {"dailyLimit": s["dailyLimit"], "usedToday": used, "queuedNow": queued_now, "need": max(0, need)}
+
+    if need <= 0 and not dry_run:
+        return {**info, "queued": 0, "eligible": 0, "skipped": {}}
+
+    cands, skipped = build_ivr_candidates(s)
+    if dry_run:
+        return {**info, "queued": 0, "eligible": len(cands), "skipped": skipped,
+                "sample": [{"name": c["name"], "phone": c["p10"], "score": c["score"]} for c in cands[:15]]}
+
+    picked = cands[:max(need, 0)]
+    base = datetime.utcnow()
+    jobs = [{
+        "leadId": c["leadId"], "collection": "Leads", "name": c["name"],
+        "phone10": c["p10"], "status": "queued", "mode": "ivr", "ivrFollowup": True,
+        "queuedBy": "Auto (IVR follow-up)", "priority": 0,
+        "createdAt": base + timedelta(milliseconds=i), "updatedAt": base,
+    } for i, c in enumerate(picked)]
+    for i in range(0, len(jobs), 500):
+        ai_call_queue_collection.insert_many(jobs[i:i + 500])
+
+    print(f"[ivr] queued {len(jobs)} IVR call(s) (eligible={len(cands)}, need={need})")
+    return {**info, "queued": len(jobs), "eligible": len(cands), "skipped": skipped}
+
+
+_ivr_next_try = 0.0
+
+
+def maybe_queue_ivr_followups():
+    """Called by the worker inside the IVR window when no IVR job is waiting. Throttled, never raises."""
+    global _ivr_next_try
+    if time.time() < _ivr_next_try:
+        return
+    _ivr_next_try = time.time() + 300
+    try:
+        s = get_ivr_settings()
+        if not s["enabled"] or not s["from"] or not s["to"]:
+            return
+        res = queue_ivr_followups()
+        _ivr_next_try = time.time() + (300 if res.get("queued") else 1200)
+    except Exception:
+        import traceback
+        traceback.print_exc()
+
+
+def process_ivr_job(job):
+    """Places ONE IVR call and moves on (result is collected later by collect_ivr_results).
+    Returns None, "defer" (outside hours) or "stop" (IVR limit reached)."""
+    job_id = job["_id"]
+
+    def _upd(**fields):
+        fields["updatedAt"] = datetime.utcnow()
+        ai_call_queue_collection.update_one({"_id": job_id}, {"$set": fields})
+
+    phone10 = job.get("phone10")
+    phone91 = "91" + str(phone10)
+    coll_name = job.get("collection") or "Leads"
+    try:
+        lead_id = ObjectId(job.get("leadId"))
+        if is_number_blocked(phone10) or is_ai_disabled_for_phone(phone91):
+            _upd(status="skipped", error="number blocked or AI disabled for this lead")
+            return None
+
+        chk = db[coll_name].find_one({"_id": lead_id}, {
+            "followup_optout": 1, "WarmedByAI": 1, "WarmedByIVR": 1,
+            "AIWarmAssignedAt": 1, "SiteVisitStatus": 1})
+        if not chk:
+            _upd(status="skipped", error="lead no longer exists")
+            return None
+        if (chk.get("followup_optout") or chk.get("WarmedByAI") or chk.get("WarmedByIVR")
+                or chk.get("AIWarmAssignedAt") or chk.get("SiteVisitStatus") in ("scheduled", "done")):
+            _upd(status="skipped", error="lead state changed (opted out / warm / site visit)")
+            return None
+
+        try:
+            placed = place_pravaah_ai_call(phone10, job.get("name"), reference_id=str(job_id), mode="ivr")
+        except PravaahError as e:
+            if e.status_code == 409:
+                _upd(status="queued", error="Outside calling hours - will retry")
+                return "defer"
+            if e.status_code == 402:
+                _upd(status="failed", error=f"IVR limit reached: {e}")
+                settings_collection.update_one(
+                    {"_id": "ai_calling"},
+                    {"$set": {"ivrEnabled": False, "ivrPausedReason": f"Pravaah IVR limit reached: {e}"}},
+                    upsert=True)
+                return "stop"
+            _upd(status="failed", error=str(e))
+            return None
+
+        now = datetime.utcnow()
+        _upd(status="ivr_placed", callId=placed.get("call_id"), placedAt=now, error=None)
+        db[coll_name].update_one({"_id": lead_id}, {"$set": {"IVRCallLastAt": now}, "$inc": {"IVRCallCount": 1}})
+        print(f"[ivr] placed {placed.get('call_id')} to {phone10}")
+        return None
+
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        _upd(status="failed", error=str(e))
+        return None
+
+
+def apply_ivr_call_to_lead(coll_name, lead_id, phone91, name, call):
+    """Saves an IVR result on the lead. Returns True if the lead showed interest (and was given to Round Robin)."""
+    now = datetime.utcnow()
+    interested = ai_call_shows_interest(call)
+    answered = bool(call.get("answered") or call.get("call_result") == "answered")
+
+    set_fields = {
+        "IVRCallLastId": call.get("call_id"),
+        "IVRCallLastAt": now,
+        "IVRCallLastResult": call.get("call_result") or "",
+        "IVRCallLastOutcome": call.get("outcome") or "",
+        "IVRCallLastDurationSecs": call.get("duration_secs"),
+        "IVRCallRecordingUrl": call.get("recording_url") or "",
+        "IVRCallInterested": interested,
+    }
+    if interested:
+        set_fields["WarmedByIVR"] = True
+        set_fields["WarmedByIVRAt"] = now
+    history_entry = {
+        "callId": call.get("call_id"), "at": now,
+        "result": call.get("call_result"), "outcome": call.get("outcome"),
+        "durationSecs": call.get("duration_secs"), "interested": interested,
+        "recordingUrl": call.get("recording_url") or "",
+    }
+    db[coll_name].update_one(
+        {"_id": lead_id},
+        {"$set": set_fields,
+         "$push": {"IVRCallHistory": {"$each": [history_entry], "$slice": -20}}}
+    )
+
+    if answered or interested:
+        try:
+            ed = db["endData"].find_one({"Number": phone91}, {"Interest Level": 1}) or {}
+            fields = {
+                "Call Status": _AI_CALL_STATUS_MAP.get(call.get("call_result") or ""),
+                "lastCallBy": "IVR", "lastCallAt": now,
+                "lastCallAtFormatted": format_ist(now), "lastUpdatedAt": now,
+                "LeadId": str(lead_id),
+            }
+            if interested:
+                fields["Customer Response"] = "Interested"
+                if not ed.get("Interest Level"):
+                    fields["Interest Level"] = "Medium"
+            fields = {k: v for k, v in fields.items() if v not in (None, "")}
+            db["endData"].update_one(
+                {"Number": phone91},
+                {"$set": fields, "$inc": {"Call_attempt": 1}, "$setOnInsert": {"Number": phone91}},
+                upsert=True)
+        except Exception as ed_err:
+            print(f"[ivr] endData sync failed: {ed_err}")
+
+    log_activity(
+        activity_type="CALLING", source_platform="IVR Calling (Pravaah)",
+        caller_number=None, caller_name="IVR", mobile=phone91, customer_name=name,
+        lead_id=str(lead_id), duration_seconds=call.get("duration_secs"),
+        status="connected" if answered else "not_connected",
+        extra={"callId": call.get("call_id"), "outcome": call.get("outcome", "")}
+    )
+
+    if interested:
+        try:
+            assign_warm_lead_round_robin(coll_name, lead_id,
+                                         assigned_by="IVR (Interested Lead)", source_label="IVR Call")
+        except Exception as rr_err:
+            print(f"[ivr] round robin assign failed (non-fatal): {rr_err}")
+    return interested
+
+
+def finalize_ivr_job(job, call, partial=False):
+    now = datetime.utcnow()
+    coll_name = job.get("collection") or "Leads"
+    phone91 = "91" + str(job.get("phone10"))
+    interested = False
+    try:
+        lead_id = ObjectId(job.get("leadId"))
+        if db[coll_name].find_one({"_id": lead_id}, {"_id": 1}):
+            interested = apply_ivr_call_to_lead(coll_name, lead_id, phone91, job.get("name"), call)
+    except Exception:
+        import traceback
+        traceback.print_exc()
+
+    ai_call_queue_collection.update_one({"_id": job["_id"]}, {"$set": {
+        "status": "done", "partial": partial, "error": None, "interested": interested,
+        "callResult": call.get("call_result"), "outcome": call.get("outcome"),
+        "durationSecs": call.get("duration_secs"), "leadStatusAfter": call.get("lead_status_after") or "",
+        "recordingUrl": call.get("recording_url") or "",
+        "call": call, "completedAt": now, "updatedAt": now,
+    }})
+    print(f"[ivr] done {job.get('phone10')}: result={call.get('call_result')} interested={interested}")
+
+
+def collect_ivr_results():
+    """Non-blocking: checks every IVR call that was placed and saves the ones that are ready."""
+    try:
+        jobs = list(ai_call_queue_collection.find({"status": "ivr_placed"}).sort("placedAt", 1).limit(IVR_COLLECT_BATCH))
+    except Exception as e:
+        print(f"[ivr] collect query failed: {e}")
+        return
+    now = datetime.utcnow()
+    for job in jobs:
+        try:
+            call_id = job.get("callId")
+            if not call_id:
+                ai_call_queue_collection.update_one(
+                    {"_id": job["_id"]}, {"$set": {"status": "failed", "error": "No call id", "updatedAt": now}})
+                continue
+
+            call = None
+            resp = requests.get(f"{PRAVAAH_BASE_URL}/calls/{call_id}", headers=_pravaah_headers(), timeout=30)
+            if resp.ok:
+                body = resp.json() or {}
+                c = body.get("call") if isinstance(body.get("call"), dict) else body
+                if isinstance(c, dict):
+                    call = c
+
+            placed = job.get("placedAt") if isinstance(job.get("placedAt"), datetime) else now
+            timed_out = (now - placed).total_seconds() > IVR_RESULT_MAX_WAIT_SEC
+
+            if call and call.get("ready"):
+                finalize_ivr_job(job, call, partial=False)
+            elif timed_out:
+                if call and (call.get("call_result") or "") not in ("", "in_progress"):
+                    finalize_ivr_job(job, call, partial=True)
+                else:
+                    ai_call_queue_collection.update_one(
+                        {"_id": job["_id"]},
+                        {"$set": {"status": "failed", "error": "No IVR result from Pravaah (timeout)",
+                                  "updatedAt": now}})
+        except Exception as e:
+            print(f"[ivr] collect error for job {job.get('_id')}: {e}")
+
+
+def _claim_call_job(extra_filter, now):
+    """Atomically takes the next queued job (highest priority first, then oldest)."""
+    q = {"status": "queued",
+         "$or": [{"runAfter": {"$exists": False}}, {"runAfter": {"$lte": now}}]}
+    q.update(extra_filter)
+    return ai_call_queue_collection.find_one_and_update(
+        q, {"$set": {"status": "calling", "startedAt": now, "updatedAt": now}},
+        sort=[("priority", -1), ("createdAt", 1)], return_document=ReturnDocument.AFTER)
+
+
+def ivr_overview():
+    s = get_ivr_settings()
+    start_utc, _, _ = get_ist_day_range_utc()
+    return {
+        **s,
+        "inWindow": is_within_ivr_hours(),
+        "windowText": f"{_fmt_hour_ampm(AI_IVR_START_HOUR)} – {_fmt_hour_ampm(AI_IVR_END_HOUR)} IST",
+        "usedToday": ivr_calls_started_today(),
+        "queuedNow": ai_call_queue_collection.count_documents({"status": "queued", "mode": "ivr"}),
+        "placedWaiting": ai_call_queue_collection.count_documents({"status": "ivr_placed"}),
+        "doneToday": ai_call_queue_collection.count_documents(
+            {"mode": "ivr", "status": "done", "completedAt": {"$gte": start_utc}}),
+        "interestedToday": ai_call_queue_collection.count_documents(
+            {"mode": "ivr", "status": "done", "interested": True, "completedAt": {"$gte": start_utc}}),
+    }
+
+
+@app.route("/api/ai-calls/ivr/config", methods=["POST"])
+def ai_calls_ivr_config():
+    """Admin: select the date window + switch IVR automation on/off.
+    Body: {"enabled":true,"from":"2026-10-01","to":"2026-11-30","dailyLimit":300,"gapDays":3,"maxAttempts":3}"""
+    if session.get("role") != "admin":
+        return jsonify({"success": False, "message": "Admin only"}), 403
+    data = request.json or {}
+    sets = {}
+
+    for key, field in (("from", "ivrFrom"), ("to", "ivrTo")):
+        if key in data:
+            v = str(data[key] or "").strip()
+            if v:
+                try:
+                    datetime.strptime(v, "%Y-%m-%d")
+                except ValueError:
+                    return jsonify({"success": False, "message": f"Invalid '{key}' date (use YYYY-MM-DD)"}), 400
+            sets[field] = v
+
+    for key, field, lo, hi in (("dailyLimit", "ivrDailyLimit", 1, 5000),
+                               ("gapDays", "ivrGapDays", 1, 30),
+                               ("maxAttempts", "ivrMaxAttempts", 1, 20)):
+        if key in data:
+            try:
+                sets[field] = max(lo, min(int(data[key]), hi))
+            except (TypeError, ValueError):
+                return jsonify({"success": False, "message": f"Invalid {key}"}), 400
+
+    if "enabled" in data:
+        sets["ivrEnabled"] = bool(data["enabled"])
+        if sets["ivrEnabled"]:
+            sets["ivrPausedReason"] = ""
+    if not sets:
+        return jsonify({"success": False, "message": "Nothing to save"}), 400
+
+    cur = get_ivr_settings()
+    m_from = sets.get("ivrFrom", cur["from"])
+    m_to = sets.get("ivrTo", cur["to"])
+    if m_from and m_to and m_to < m_from:
+        return jsonify({"success": False, "message": "'To' date must be after 'From' date"}), 400
+    if sets.get("ivrEnabled") and not (m_from and m_to):
+        return jsonify({"success": False, "message": "Select the From / To date range first"}), 400
+    if sets.get("ivrEnabled") and not PRAVAAH_API_KEY:
+        return jsonify({"success": False, "message": "PRAVAAH_API_KEY is not set in .env"}), 503
+
+    settings_collection.update_one({"_id": "ai_calling"}, {"$set": sets}, upsert=True)
+    return jsonify({"success": True, "ivr": ivr_overview()}), 200
+
+
+@app.route("/api/ai-calls/ivr/run", methods=["POST"])
+def ai_calls_ivr_run():
+    """Admin: preview (dryRun) or queue IVR calls now from the saved date window.
+    Body: {"dryRun": true}  or  {"limit": 300}. Calls are still only placed inside the IVR window."""
+    if session.get("role") != "admin":
+        return jsonify({"success": False, "message": "Admin only"}), 403
+    if not PRAVAAH_API_KEY:
+        return jsonify({"success": False, "message": "PRAVAAH_API_KEY is not set in .env"}), 503
+    data = request.json or {}
+    limit = None
+    if data.get("limit") not in (None, ""):
+        try:
+            limit = max(1, min(int(data["limit"]), 5000))
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "message": "Invalid limit"}), 400
+    try:
+        res = queue_ivr_followups(limit=limit, dry_run=bool(data.get("dryRun")))
+        return jsonify({"success": True, "inIvrWindow": is_within_ivr_hours(), **res}), 200
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({"success": False, "message": str(e)}), 500
+
+
+@app.route("/api/ai-calls/ivr/status", methods=["GET"])
+def ai_calls_ivr_status():
+    if session.get("role") not in ("admin", "emp"):
+        return jsonify({"success": False, "message": "Staff only"}), 403
+    return jsonify({"success": True, **ivr_overview()}), 200
+
+
 
 def _pravaah_headers():
     if not PRAVAAH_API_KEY:
@@ -13845,13 +14371,19 @@ def _pravaah_headers():
     return {"X-API-Key": PRAVAAH_API_KEY, "Content-Type": "application/json"}
 
 
-def place_pravaah_ai_call(phone10, name, reference_id):
-    """POST /calls/place with mode=ai. Returns the 202 body (call_id, result_url...)."""
-    payload = {"phone": phone10, "mode": "ai", "reference_id": reference_id}
+def place_pravaah_ai_call(phone10, name, reference_id, mode="ai"):
+    """POST /calls/place with mode=ai (live AI conversation) or mode=ivr (plays the agent's IVR recording).
+    Returns the 202 body (call_id, result_url...)."""
+    payload = {"phone": phone10, "mode": mode, "reference_id": reference_id}
     if name:
         payload["name"] = name
-    if PRAVAAH_AGENT_ID:
-        payload["agent_id"] = PRAVAAH_AGENT_ID
+    if mode == "ivr":
+        payload["tag"] = "ivr"
+        agent = PRAVAAH_IVR_AGENT_ID or PRAVAAH_AGENT_ID
+    else:
+        agent = PRAVAAH_AGENT_ID
+    if agent:
+        payload["agent_id"] = agent
     try:
         resp = requests.post(f"{PRAVAAH_BASE_URL}/calls/place",
                              headers=_pravaah_headers(), json=payload, timeout=30)
@@ -14052,8 +14584,8 @@ def apply_ai_call_to_lead(coll_name, lead_id, call, reqs):
     )
     schedule_ai_score(coll_name, lead_id)   # NEW: re-score with the new transcript/summary
 
-    # ---- WARM lead -> next Round Robin employee + WhatsApp ----
-    if status_after == "warm":
+    # ---- interested lead (warm / hot / interested / callback) -> next Round Robin employee + WhatsApp ----
+    if ai_call_shows_interest(call):
         try:
             assign_warm_lead_round_robin(coll_name, lead_id)
         except Exception as warm_err:
@@ -14263,6 +14795,7 @@ def ai_calls_started_today():
     """Calls placed so far today (IST day). Used for the daily quota."""
     start_utc, _, _ = get_ist_day_range_utc()
     return ai_call_queue_collection.count_documents({
+        "mode": {"$ne": "ivr"},
         "startedAt": {"$gte": start_utc},
         "status": {"$in": ["calling", "waiting_result", "done", "failed"]}
     })
@@ -14281,7 +14814,9 @@ def ai_call_worker_loop():
     while True:
         try:
             cfg = settings_collection.find_one({"_id": "ai_calling"}) or {}
-            if not cfg.get("enabled", AI_CALLING_DEFAULT_ENABLED):
+            ai_enabled = bool(cfg.get("enabled", AI_CALLING_DEFAULT_ENABLED))
+            ivr_enabled = bool(cfg.get("ivrEnabled", False))
+            if not (ai_enabled or ivr_enabled):
                 time.sleep(20)
                 continue
             # 9 AM - 6 PM IST only. Evening / night / early morning = silence.
@@ -14299,24 +14834,37 @@ def ai_call_worker_loop():
                 {"$set": {"status": "failed", "error": "Interrupted (restart / timeout)"}}
             )
 
-            # daily quota reached -> rest of the queue waits for tomorrow's 9 AM window
-            if ai_calls_started_today() >= get_ai_daily_limit():
-                time.sleep(300)
-                continue
+            collect_ivr_results()                      # save results of IVR calls placed earlier (non-blocking)
 
-            job = ai_call_queue_collection.find_one_and_update(
-                {"status": "queued",
-                 "$or": [{"runAfter": {"$exists": False}}, {"runAfter": {"$lte": now}}]},
-                {"$set": {"status": "calling", "startedAt": now, "updatedAt": now}},
-                sort=[("priority", -1), ("createdAt", 1)], return_document=ReturnDocument.AFTER
-            )
+            in_ivr_window = is_within_ivr_hours()
+            job = None
+
+            # 1) AI jobs. Inside the IVR window ONLY new incoming leads (priority 3) are allowed.
+            if ai_enabled and ai_calls_started_today() < get_ai_daily_limit():
+                ai_filter = {"mode": {"$ne": "ivr"}}
+                if in_ivr_window:
+                    ai_filter["priority"] = {"$gte": AI_NEW_LEAD_PRIORITY}
+                job = _claim_call_job(ai_filter, now)
+
+            # 2) IVR jobs, only 10 AM - 1 PM
+            if not job and ivr_enabled and in_ivr_window \
+                    and ivr_calls_started_today() < get_ivr_settings()["dailyLimit"]:
+                job = _claim_call_job({"mode": "ivr"}, now)
+
             if not job:
-                maybe_queue_ai_followups()   # queue empty -> fill today's quota with follow-ups
+                if ai_enabled:
+                    maybe_queue_ai_followups()         # only acts from 1 PM (see ai_followup_phase_open)
+                if ivr_enabled and in_ivr_window:
+                    maybe_queue_ivr_followups()        # fills today's IVR quota from the selected date window
                 time.sleep(15)
                 continue
 
-            outcome = process_ai_call_job(job)          # places call, WAITS for result, saves it
-            time.sleep(300 if outcome == "defer" else AI_CALL_GAP_SECONDS)   # 3 sec, then next lead
+            if job.get("mode") == "ivr":
+                outcome = process_ivr_job(job)         # places the IVR call and moves on
+                time.sleep(300 if outcome == "defer" else IVR_GAP_SECONDS)
+            else:
+                outcome = process_ai_call_job(job)     # places call, WAITS for result, saves it
+                time.sleep(300 if outcome == "defer" else AI_CALL_GAP_SECONDS)   # 3 sec, then next lead
 
         except Exception:
             import traceback
@@ -14665,7 +15213,7 @@ def ai_calls_overview():
         cfg = settings_collection.find_one({"_id": "ai_calling"}) or {}
         limit = get_ai_daily_limit()
         used = ai_calls_started_today()
-        queued = ai_call_queue_collection.count_documents({"status": "queued"})
+        queued = ai_call_queue_collection.count_documents({"status": "queued", "mode": {"$ne": "ivr"}})
 
         cur = ai_call_queue_collection.find_one(
             {"status": {"$in": ["calling", "waiting_result"]}}, {"name": 1, "phone10": 1, "status": 1})
@@ -14714,7 +15262,8 @@ def ai_calls_overview():
             "current": ({"name": cur.get("name") or "Lead", "phone": cur.get("phone10"),
                          "status": cur.get("status")} if cur else None),
             "today": today, "campaigns": camps,
-            "followup": ai_followup_overview()
+            "followup": ai_followup_overview(),
+            "ivr": ivr_overview()
         }), 200
     except Exception as e:
         import traceback
