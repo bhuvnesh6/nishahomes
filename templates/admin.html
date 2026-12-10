@@ -2208,6 +2208,13 @@ body{background:#F6F4EF}
         <div class="form-group"><label class="form-label">Type</label><input class="form-input" id="summaryType" readonly></div>
       </div>
       <div class="form-group">
+        <label class="form-label">Call Type</label>
+        <select class="form-select" id="callMode">
+          <option value="Call" selected>📞 Call</option>
+          <option value="WhatsApp Call">💬 WhatsApp Call</option>
+        </select>
+      </div>
+      <div class="form-group">
         <label class="form-label">Call Status *</label>
         <select class="form-select" id="callStatus">
           <option value="">Select</option>
@@ -4466,6 +4473,7 @@ function openCallLogModal(btn){
   document.getElementById('summaryBudget').value = draft.budget!==undefined ? draft.budget : (data.budget||'');
   document.getElementById('summaryTimeline').value = draft.timeline!==undefined ? draft.timeline : (data.timeline||'');
   document.getElementById('summaryNote').value = draft.note!==undefined ? draft.note : (data.note||'');
+  document.getElementById('callMode').value = draft.callMode||'Call';
   document.getElementById('callStatus').value = draft.callStatus||'';
   document.getElementById('customerResponse').value = draft.customerResponse||'';
   document.getElementById('interestLevel').value = draft.interestLevel||'Very High';
@@ -4487,6 +4495,7 @@ function captureCallLogDraft(){
     budget: document.getElementById('summaryBudget').value,
     timeline: document.getElementById('summaryTimeline').value,
     note: document.getElementById('summaryNote').value,
+    callMode: document.getElementById('callMode').value,
     callStatus: document.getElementById('callStatus').value,
     customerResponse: document.getElementById('customerResponse').value,
     interestLevel: document.getElementById('interestLevel').value,
@@ -4537,6 +4546,7 @@ document.getElementById('callLogForm').addEventListener('submit',async e=>{
     phone, leadType:type,
     name:document.getElementById('callLogName').value,
     location, property, budget, timeline, note,
+    callMode:document.getElementById('callMode').value,
     callStatus:document.getElementById('callStatus').value,
     customerResponse:document.getElementById('customerResponse').value,
     interestLevel:document.getElementById('interestLevel').value,

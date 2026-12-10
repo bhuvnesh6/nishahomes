@@ -2954,7 +2954,10 @@ def add_call_log():
         current_attempt = (existing_end_doc or {}).get("Call_attempt", 0)
         attempt_number = current_attempt + 1
 
+        call_mode = "WhatsApp Call" if data.get("callMode") == "WhatsApp Call" else "Call"
+
         log_entry = {
+            "CallMode": call_mode,
             "Number": number,
             "Name": data.get("name", ""),
             "LeadType": data.get("leadType", ""),
@@ -12152,9 +12155,8 @@ def _employee_or_clause(num_field, name_field, number, name):
 
 
 def _calling_query(start, end, emp_number, emp_name):
-    """Calling activity is read straight from callLogs (the source of truth,
-    same as Team Status) so it can never disagree with that page."""
-    q = {}
+    """Only SAVED call logs count (Call + WhatsApp Call), not button clicks."""
+    q = {"CallAttemptOnly": {"$ne": True}}
     if start is not None:
         q["CreatedAt"] = {"$gte": start, "$lte": end}
     if emp_number is not None:
@@ -12231,7 +12233,8 @@ def activity_summary():
                 "totalDuration": 0,
                 "connected": max(0, c["total"] - c["attemptOnly"] - c["lost"]),
                 "notConnected": c["lost"],
-                "attempted": c["attemptOnly"],      # raw Call-button clicks
+                "waCalls": call_logs_collection.count_documents(
+                    {**_calling_query(start, end, emp_number, emp_name), "CallMode": "WhatsApp Call"}),
                 "newCount": 0,
                 "duplicateCount": 0,
             }
@@ -12241,6 +12244,38 @@ def activity_summary():
 
         summary["SITE_VISIT"].update(get_weekly_visit_stats(emp_number, emp_name))
         return jsonify({"success": True, "period": period, "data": summary}), 200
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({"success": False, "message": str(e)}), 500
+
+
+@app.route("/api/activity/call-targets", methods=["GET"])
+def activity_call_targets():
+    """Saved call logs per team member for one IST day, against the daily target."""
+    if session.get("role") not in ("admin", "emp"):
+        return jsonify({"success": False, "message": "Staff only"}), 403
+    try:
+        day = "yesterday" if request.args.get("day") == "yesterday" else "today"
+        start, end = get_wa_report_range(day)
+
+        member_query = {"roll": {"$in": ["admin", "emp"]}, "Active": {"$ne": False}}
+        emp_number, _ = _resolve_activity_employee(request.args.get("number"))
+        if emp_number is not None:
+            member_query["Employee number"] = emp_number
+
+        data = []
+        for m in db["teamAssign"].find(member_query, {"Employee name": 1, "Employee number": 1}):
+            num, name = m.get("Employee number"), m.get("Employee name")
+            if num is None:
+                continue
+            q = _calling_query(start, end, num, name)
+            total = call_logs_collection.count_documents(q)
+            wa = call_logs_collection.count_documents({**q, "CallMode": "WhatsApp Call"})
+            data.append({"name": name or "Unknown", "total": total, "phone": total - wa, "whatsapp": wa})
+
+        data.sort(key=lambda x: (-x["total"], x["name"].lower()))
+        return jsonify({"success": True, "target": ACTIVITY_REPORT_TARGETS["CALLING"], "data": data}), 200
     except Exception as e:
         import traceback
         traceback.print_exc()
@@ -12311,7 +12346,8 @@ def activity_list():
                     "startTime": format_ist(created) if isinstance(created, datetime) else "-",
                     "extra": {
                         "callStatus": c.get("CallStatus", ""),
-                        "interestLevel": c.get("InterestLevel", "")
+                        "interestLevel": c.get("InterestLevel", ""),
+                        "detail": " · ".join(filter(None, [c.get("CallMode") or "Call", c.get("CallStatus")]))
                     }
                 }))
 
@@ -12802,6 +12838,8 @@ def compute_activity_summary(emp_number, emp_name, start, end):
         summary["CALLING"]["count"] = c["total"]
         summary["CALLING"]["notConnected"] = c["lost"]
         summary["CALLING"]["connected"] = max(0, c["total"] - c["attemptOnly"] - c["lost"])
+        summary["CALLING"]["waCalls"] = call_logs_collection.count_documents(
+            {**_calling_query(start, end, emp_number, emp_name), "CallMode": "WhatsApp Call"})
 
     summary["SITE_VISIT"].update(get_weekly_visit_stats(emp_number, emp_name))
     summary["WHATSAPP"].update(get_wa_message_stats(emp_number, start, end))
@@ -12900,6 +12938,7 @@ def build_team_report_rows(emp_numbers, start, end):
             "number": num,
             "name": name,
             "wa": summary.get("WHATSAPP", {}),
+            "calls": summary.get("CALLING", {}),
             "vals": vals,
             "score": int(round(sum(parts) / len(parts) * 100)) if parts else 0,
             "total": sum(summary.get(t, {}).get("count", 0) for t in ACTIVITY_TYPES),
@@ -13015,7 +13054,10 @@ def build_activity_comparison_image(rows, slot_title, ist_now):
         for i, t in enumerate(acts):
             v = r["vals"][t]
             count, target = v["count"], v["target"]
-            color = _activity_level_color(count, target)
+            if t == "CALLING" and not slot_title.startswith("Afternoon"):
+                color = REPORT_GREEN if count >= target else REPORT_RED   # night report: 60+ green, else red
+            else:
+                color = _activity_level_color(count, target)
             cx0 = act_x0 + i * col_act
             ry = y + 10
             d.rounded_rectangle([cx0 + 6, ry, cx0 + col_act - 6, y + row_h - 10], radius=12, fill=_level_tint(color))
@@ -13099,6 +13141,11 @@ def build_activity_report_caption(shared, emp_number, slot_title):
     me = next((r for r in rows if r["number"] == emp_number), None)
     if me:
         lines.append(f"👤 You: rank #{me['rank']} of {len(rows)} | score {me['score']}%")
+        calls = me["vals"]["CALLING"]
+        wa_calls = me.get("calls", {}).get("waCalls", 0)
+        mark = "🟢" if calls["count"] >= calls["target"] else "🔴"
+        lines.append(f"{mark} Calls today: {calls['count']}/{calls['target']} "
+                     f"(📞 {calls['count'] - wa_calls} call · 💬 {wa_calls} WhatsApp)")
         wa = me.get("wa") or {}
         if wa.get("incoming") or wa.get("outgoing"):
             lines.append(f"💬 WhatsApp today: ↓{wa.get('incoming', 0)} received · ↑{wa.get('outgoing', 0)} sent · {wa.get('contacts', 0)} customers")

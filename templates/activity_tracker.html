@@ -89,6 +89,17 @@ label.fld{display:block;font-size:12px;color:var(--muted);margin:8px 0 4px;font-
 
     <div class="stat-grid" id="statGrid"></div>
 
+  <div class="card">
+    <h2>🎯 Daily Call Log Target</h2>
+    <div class="filters">
+      <select id="targetDay" onchange="loadCallTargets()">
+        <option value="today">Today</option>
+        <option value="yesterday">Yesterday</option>
+      </select>
+    </div>
+    <div id="callTargets"><div class="empty">Loading…</div></div>
+  </div>
+
   <div class="card" id="waReportCard">
     <h2>💬 WhatsApp Messaging Report</h2>
     <div class="sub" style="margin-bottom:12px">Team members whose WhatsApp is connected through the Wirebase API · 1-to-1 chats only · tap a member to see the customers</div>
@@ -206,7 +217,7 @@ async function loadSummary(){
   const g=k=>d[k]||{count:0,newCount:0,duplicateCount:0,connected:0,notConnected:0};
   const w=g('WHATSAPP');
   const cards=[
-    ['CALLING','☎️ Calling',`${g('CALLING').connected} connected · ${g('CALLING').notConnected} not connected · ${g('CALLING').attempted||0} button clicks`],
+    ['CALLING','☎️ Call Logs',`📞 ${g('CALLING').count-(g('CALLING').waCalls||0)} call · 💬 ${g('CALLING').waCalls||0} WhatsApp call · ${g('CALLING').connected} connected · ${g('CALLING').notConnected} not connected`],
     ['WHATSAPP','💬 WhatsApp (CRM log)',`Wirebase DMs: ↓ <b>${w.incoming||0}</b> received · ↑ <b>${w.outgoing||0}</b> sent · <b>${w.contacts||0}</b> customers`],
     ['NISHA_HOMES_LISTING','🏠 Inventory / Project Added',`${g('NISHA_HOMES_LISTING').newCount} new`],
     ['LISTING_EDIT','✏️ Inventory / Project Edited','updates made'],
@@ -256,7 +267,28 @@ async function loadList(){
   `).join('');
 }
 
-function reload(){loadSummary();loadList();}
+function reload(){loadSummary();loadList();loadCallTargets();}
+
+async function loadCallTargets(){
+  const box=$('#callTargets');
+  const q=new URLSearchParams({day:$('#targetDay').value});
+  const number=$('#callerSelect').value; if(number)q.set('number',number);
+  try{
+    const j=await (await fetch('/api/activity/call-targets?'+q)).json();
+    if(!j.success){box.innerHTML=`<div class="empty">${esc(j.message||'Failed to load')}</div>`;return;}
+    box.innerHTML=j.data.map(u=>{
+      const done=u.total>=j.target, color=done?'var(--green)':'var(--red)';
+      const pct=Math.min(100,Math.round(u.total*100/j.target));
+      return `
+      <div class="list-item" style="border-left:4px solid ${color}">
+        <div class="list-top"><b>${esc(u.name)}</b><b style="color:${color}">${u.total} / ${j.target}</b></div>
+        <div style="height:6px;background:var(--line);border-radius:6px;margin:7px 0;overflow:hidden"><div style="height:100%;width:${pct}%;background:${color}"></div></div>
+        <div class="mini">📞 ${u.phone} call · 💬 ${u.whatsapp} WhatsApp call · ${done?'Target done ✓':(j.target-u.total)+' more needed'}</div>
+      </div>`;
+    }).join('')||'<div class="empty">No team members found.</div>';
+  }catch(e){box.innerHTML='<div class="empty">Failed to load</div>';}
+}
+setInterval(loadCallTargets,60000);
 
 function setMode(m){
   document.querySelectorAll('.card .tabs2 .t[data-mode]').forEach(t=>t.classList.toggle('on',t.dataset.mode===m));
