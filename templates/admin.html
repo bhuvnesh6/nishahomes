@@ -4374,79 +4374,78 @@ document.getElementById('confirmExportBtn').addEventListener('click', ()=>{
   }
 });
 
-async function exportCurrentPage(){
-  if(currentPageLeadsForExport.length === 0){
-    alert('No leads to export on this page');
-    return;
-  }
-  const btn = document.getElementById('exportExcelBtn');
-  const originalText = btn.innerHTML;
-  btn.innerHTML = 'Exporting…';
-  btn.disabled = true;
-
-  const payload = {
+function exportCurrentPage(){
+  if(!currentPageLeadsForExport.length){ alert('No leads to export on this page'); return; }
+  startExport({
     leads: currentPageLeadsForExport.map(l => ({
       id: l._id,
       phone: telNumber(fmtPhone(l['Phone Number'])),
-      type: l._leadType,
+      type: l._sourceType || l._leadType,
       name: l['Lead Name'] || l.Name || ''
     }))
-  };
-
-  try{
-    const res = await fetch(`${BASE}/export-leads`, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(payload)
-    });
-    if(!res.ok) throw new Error('Export failed');
-    const blob = await res.blob();
-    const url = window.URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `Leads_Page${currentPage}_${new Date().toISOString().slice(0,10)}.xlsx`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    window.URL.revokeObjectURL(url);
-  }catch(err){
-    console.error(err);
-    alert('Export failed. Please try again.');
-  }finally{
-    btn.innerHTML = originalText;
-    btn.disabled = false;
-  }
+  });
 }
 
-async function exportByDateRange(period, type){
+function exportByDateRange(period, type){ startExport({ period, type }); }
+
+const EXPORT_KEY = 'nh_export_job';
+
+async function startExport(payload){
+  try{
+    const res = await fetch(`${BASE}/export-leads`, {
+      method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)
+    });
+    const d = await res.json();
+    if(!d.success) throw new Error(d.message || 'Could not start export');
+    localStorage.setItem(EXPORT_KEY, d.jobId);
+    watchExport(d.jobId);
+  }catch(e){ console.error(e); alert('Export failed: ' + e.message); }
+}
+
+async function watchExport(jobId){
   const btn = document.getElementById('exportExcelBtn');
   const originalText = btn.innerHTML;
-  btn.innerHTML = 'Exporting…';
   btn.disabled = true;
+  btn.textContent = 'Preparing file…';
+  let fails = 0;
   try{
-    const res = await fetch(`${BASE}/export-leads`, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ period, type })
-    });
-    if(!res.ok) throw new Error('Export failed');
-    const blob = await res.blob();
-    const url = window.URL.createObjectURL(blob);
+    while(true){
+      await new Promise(r => setTimeout(r, 3000));
+      let d;
+      try{
+        d = await (await fetch(`${BASE}/export-leads/status/${jobId}`)).json();
+        fails = 0;
+      }catch(e){
+        if(++fails > 20) throw new Error('Lost connection. Reload the page to resume.');
+        continue;
+      }
+      if(!d.success || d.status === 'failed'){
+        localStorage.removeItem(EXPORT_KEY);
+        throw new Error(d.error || d.message);
+      }
+      if(d.status === 'done') break;
+      btn.textContent = `Exporting… ${d.progress}%`;
+    }
+    localStorage.removeItem(EXPORT_KEY);
     const a = document.createElement('a');
-    a.href = url;
-    a.download = `Leads_${period}_${type}_${new Date().toISOString().slice(0,10)}.xlsx`;
+    a.href = `${BASE}/export-leads/download/${jobId}`;
     document.body.appendChild(a);
     a.click();
     a.remove();
-    window.URL.revokeObjectURL(url);
-  }catch(err){
-    console.error(err);
-    alert('Export failed. Please try again.');
+  }catch(e){
+    console.error(e);
+    alert('Export failed: ' + e.message);
   }finally{
     btn.innerHTML = originalText;
     btn.disabled = false;
   }
 }
+
+// resume an export if the page was reloaded while it was running
+window.addEventListener('load', () => {
+  const id = localStorage.getItem(EXPORT_KEY);
+  if(id) watchExport(id);
+});
 
 /* ═══════════════════════════════════
    CALL LOG MODAL

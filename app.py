@@ -3894,235 +3894,231 @@ def delete_lead():
 
 #excel
 
-@app.route("/api/export-leads", methods=["POST"])
-def export_leads():
-    """
-    Builds an Excel export of leads.
-    """
-    try:
-        data = request.json or {}
-        leads_input = data.get("leads", [])
-        period = data.get("period")                 # "this_month" | "last_month" | "last_3_months" | "all" | None
-        lead_type_filter = data.get("type", "all")   # "all" | "buying" | "rental" | "selling" | "agent"
+# ===== SERVER-SIDE EXCEL EXPORT (background job -> poll -> download) =====
+from openpyxl.cell import WriteOnlyCell
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 
-        # Date-range based export (used when no explicit page-selection is sent)
-        if not leads_input and period:
-            start_date, end_date = get_date_range(period)
-            types_to_scan = (
-                [lead_type_filter] if lead_type_filter != "all"
-                else ["buying", "rental", "selling", "agent"]
-            )
+EXPORT_DIR = os.path.join(DATA_DIR or os.path.dirname(os.path.abspath(__file__)), "exports")
+os.makedirs(EXPORT_DIR, exist_ok=True)
+EXPORT_KEEP_SECONDS = 24 * 3600
+EXPORT_MAX_CALL_COLUMNS = 50
+export_jobs_collection = db["exportJobs"]
+try:
+    export_jobs_collection.create_index("createdAt", expireAfterSeconds=EXPORT_KEEP_SECONDS)
+except Exception as _ex_err:
+    print(f"[startup] exportJobs index warning: {_ex_err}")
 
-            leads_input = []
-            for t in types_to_scan:
-                collection_name = COLLECTION_MAP.get(t, "Leads")
+EXPORT_LEAD_FIELDS = {k: 1 for k in (
+    "Lead Name", "Name", "Phone Number", "Date", "Location Interested In", "Property Location",
+    "Property Type", "Budget Range", "Expected Price", "AssignTo")}
 
-                try:
-                    cursor = db[collection_name].find()
-                except Exception as scan_err:
-                    print(f"[export] Failed scanning collection '{collection_name}': {scan_err}")
-                    continue
 
-                for d in cursor:
-                    try:
-                        if start_date:
-                            lead_date = parse_lead_date(d.get("Date"))
-                            if not lead_date or lead_date < start_date or lead_date > end_date:
-                                continue
-                        leads_input.append({
-                            "id": str(d["_id"]),
-                            "phone": d.get("Phone Number", ""),
-                            "type": t,
-                            "name": d.get("Lead Name") or d.get("Name") or ""
-                        })
-                    except Exception as row_err:
-                        print(f"[export] Skipping malformed doc in '{collection_name}': {row_err}")
+def _chunks(items, size=1000):
+    for i in range(0, len(items), size):
+        yield items[i:i + size]
+
+
+def _xl(value):
+    """Makes any Mongo value safe for an Excel cell."""
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return "-"
+    if isinstance(value, (int, float)):
+        return value
+    return ILLEGAL_CHARACTERS_RE.sub("", str(value))[:32000]
+
+
+def build_leads_export(data, out_path, progress):
+    leads_input = data.get("leads") or []
+    period = data.get("period")
+    type_filter = data.get("type", "all")
+    docs = {}  # (collection, id) -> lead doc
+
+    if not leads_input and period:
+        start, end = get_date_range(period)
+        types = ["buying", "rental", "selling", "agent"] if type_filter == "all" else [type_filter]
+        for t in types:
+            coll = COLLECTION_MAP.get(t, "Leads")
+            for d in db[coll].find({}, EXPORT_LEAD_FIELDS):
+                if start:
+                    dt = parse_lead_date(d.get("Date"))
+                    if not dt or dt < start or dt > end:
                         continue
-
-        if not leads_input:
-            return jsonify({"error": "No leads found for the selected filters"}), 400
-
-        end_collection = db["endData"]
-        rows = []
-        max_calls = 0
-        skipped = 0
-
-        # ---- PASS 1: group items by target collection, batch-fetch lead docs by _id ----
-        items_by_collection = {}
+                lid = str(d["_id"])
+                docs[(coll, lid)] = d
+                leads_input.append({"id": lid, "phone": d.get("Phone Number", ""), "type": t})
+    else:
+        by_coll = {}
         for item in leads_input:
-            collection_name = COLLECTION_MAP.get(item.get("type", "buying"), "Leads")
-            items_by_collection.setdefault(collection_name, []).append(item)
-
-        lead_docs_by_key = {}   # (collection_name, lead_id_str) -> doc
-        for collection_name, items in items_by_collection.items():
-            ids = []
-            for item in items:
-                lid = item.get("id")
-                if lid:
-                    try:
-                        ids.append(ObjectId(lid))
-                    except Exception:
-                        pass
-            if ids:
-                for d in db[collection_name].find({"_id": {"$in": ids}}):
-                    lead_docs_by_key[(collection_name, str(d["_id"]))] = d
-
-        # ---- PASS 2: normalize phones, fall back to a regex lookup ONLY for
-        # rows that had no usable id-based match, and collect every phone we
-        # still need endData/call-log info for ----
-        prepared = []
-        phones_needed = set()
-
-        for item in leads_input:
-            lead_id = item.get("id")
-            lead_type = item.get("type", "buying")
-            collection_name = COLLECTION_MAP.get(lead_type, "Leads")
-
-            raw_phone = item.get("phone", "")
-            phone = normalize_number(raw_phone)
-            valid_phone = bool(phone) and len(phone) >= 8
-            if valid_phone and not phone.startswith("91"):
-                phone = "91" + phone
-
-            lead_doc = lead_docs_by_key.get((collection_name, str(lead_id))) if lead_id else None
-            if not lead_doc and valid_phone:
-                try:
-                    safe_phone = re.escape(phone)
-                    lead_doc = db[collection_name].find_one({"Phone Number": {"$regex": safe_phone}})
-                except Exception:
-                    lead_doc = None
-
-            prepared.append((item, lead_type, phone, valid_phone, raw_phone, lead_doc or {}))
-            if valid_phone:
-                phones_needed.add(phone)
-
-        # ---- PASS 3: ONE batched query each for endData + callLogs instead
-        # of one query per row (this was the N+1 hotspot causing the 502) ----
-        end_data_map = {}
-        if phones_needed:
-            for ed in end_collection.find({"Number": {"$in": list(phones_needed)}}):
-                end_data_map[ed.get("Number")] = ed
-
-        call_logs_map = {}
-        if phones_needed:
-            for c in call_logs_collection.find({"Number": {"$in": list(phones_needed)}}).sort("CreatedAt", 1):
-                call_logs_map.setdefault(c.get("Number"), []).append(c)
-
-        # ---- PASS 4: build rows purely from in-memory data ----
-        for item, lead_type, phone, valid_phone, raw_phone, lead_doc in prepared:
             try:
-                end_doc = end_data_map.get(phone, {}) if valid_phone else {}
-                call_logs = call_logs_map.get(phone, []) if valid_phone else []
+                coll = COLLECTION_MAP.get(item.get("type"), "Leads")
+                by_coll.setdefault(coll, []).append(ObjectId(item.get("id")))
+            except Exception:
+                pass
+        for coll, ids in by_coll.items():
+            for part in _chunks(ids):
+                for d in db[coll].find({"_id": {"$in": part}}, EXPORT_LEAD_FIELDS):
+                    docs[(coll, str(d["_id"]))] = d
 
-                max_calls = max(max_calls, len(call_logs))
+    if not leads_input:
+        raise ValueError("No leads found for the selected filters")
+    progress(15)
 
-                rows.append({
-                    "name": lead_doc.get("Lead Name") or lead_doc.get("Name") or item.get("name") or "Unknown",
-                    "phone": ("+" + phone) if valid_phone else (str(raw_phone) or "-"),
-                    "type": str(lead_type).capitalize(),
-                    "location": lead_doc.get("Location Interested In") or lead_doc.get("Property Location") or "-",
-                    "property": lead_doc.get("Property Type", "-"),
-                    "budget": lead_doc.get("Budget Range") or lead_doc.get("Expected Price") or "-",
-                    "assigned_to": lead_doc.get("AssignTo", "-"),
-                    "call_status": end_doc.get("Call Status", "-"),
-                    "interest_level": end_doc.get("Interest Level", "-"),
-                    "next_followup": end_doc.get("Next Follow-up Timeline", "-"),
-                    "next_call_date": end_doc.get("Next Call Date", "-"),
-                    "total_calls": len(call_logs),
-                    "calls": call_logs
-                })
+    prepared, phones = [], set()
+    for item in leads_input:
+        lead_type = item.get("type") or "buying"
+        coll = COLLECTION_MAP.get(lead_type, "Leads")
+        doc = docs.get((coll, str(item.get("id"))))
+        if doc is None:
+            _, doc = find_lead_by_any_phone(item.get("phone"), prefer_collection=coll)
+        phone = normalize_number(item.get("phone"))
+        if len(phone) < 8:
+            phone = ""
+        elif not phone.startswith("91"):
+            phone = "91" + phone
+        if phone:
+            phones.add(phone)
+        prepared.append((item, lead_type, phone, doc or {}))
 
-            except Exception as item_err:
-                skipped += 1
-                print(f"[export] Skipping row due to error: {item_err}")
-                continue
+    end_map, calls_map = {}, {}
+    for part in _chunks(list(phones)):
+        query = {"Number": {"$in": part}}
+        for ed in db["endData"].find(query, {"Number": 1, "Call Status": 1, "Interest Level": 1,
+                                             "Next Follow-up Timeline": 1, "Next Call Date": 1}):
+            end_map[ed.get("Number")] = ed
+        for c in call_logs_collection.find(query, {"Number": 1, "CreatedAt": 1, "CallStatus": 1,
+                                                   "CustomerResponse": 1, "CallerRemarks": 1}):
+            calls_map.setdefault(c.get("Number"), []).append(c)
+    for logs in calls_map.values():
+        logs.sort(key=lambda c: c.get("CreatedAt") or datetime.min)
+    progress(40)
 
-        if not rows:
-            return jsonify({"error": "No leads could be exported (all rows failed)"}), 400
+    max_calls = min(max((len(v) for v in calls_map.values()), default=0), EXPORT_MAX_CALL_COLUMNS)
+    headers = ["Lead Name", "Phone", "Type", "Location", "Property", "Budget", "Assigned To",
+               "Current Status", "Interest Level", "Next Follow-up", "Next Call Date", "Total Calls"]
+    for i in range(1, max_calls + 1):
+        headers += [f"Call {i} - Date & Time", f"Call {i} - Status",
+                    f"Call {i} - Response", f"Call {i} - Remarks"]
 
-        # Build workbook
-        wb = Workbook()
-        ws = wb.active
-        ws.title = "Leads Export"
+    wb = Workbook(write_only=True)
+    ws = wb.create_sheet("Leads Export")
+    widths = [22, 16, 10, 18, 16, 14, 16, 20, 14, 18, 14, 10] + [20, 16, 18, 22] * max_calls
+    for i, w in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(i)].width = w
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{len(prepared) + 1}"
 
-        base_headers = [
-            "Lead Name", "Phone", "Type", "Location", "Property", "Budget",
-            "Assigned To", "Current Status", "Interest Level",
-            "Next Follow-up", "Next Call Date", "Total Calls"
+    thin = Side(style="thin", color="D1D5DB")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    align = Alignment(vertical="center", wrap_text=True)
+    head_fill = PatternFill(start_color="2D3142", end_color="2D3142", fill_type="solid")
+    alt_fill = PatternFill(start_color="FDF1EB", end_color="FDF1EB", fill_type="solid")
+    head_font = Font(color="FFFFFF", bold=True, size=11)
+
+    def cell(value, fill=None, font=None):
+        c = WriteOnlyCell(ws, value=_xl(value))
+        if isinstance(c.value, str):
+            c.data_type = "s"   # text starting with "=" must not become a formula
+        c.border, c.alignment = border, align
+        if fill:
+            c.fill = fill
+        if font:
+            c.font = font
+        return c
+
+    ws.append([cell(h, head_fill, head_font) for h in headers])
+
+    for n, (item, lead_type, phone, lead) in enumerate(prepared, start=1):
+        ed = end_map.get(phone, {})
+        logs = calls_map.get(phone, [])
+        row = [
+            lead.get("Lead Name") or lead.get("Name") or item.get("name") or "Unknown",
+            ("+" + phone) if phone else item.get("phone"),
+            str(lead_type).capitalize(),
+            lead.get("Location Interested In") or lead.get("Property Location"),
+            lead.get("Property Type"),
+            lead.get("Budget Range") or lead.get("Expected Price"),
+            lead.get("AssignTo"),
+            ed.get("Call Status"), ed.get("Interest Level"),
+            ed.get("Next Follow-up Timeline"), ed.get("Next Call Date"),
+            len(logs),
         ]
-        call_headers = []
-        for i in range(1, max_calls + 1):
-            call_headers += [
-                f"Call {i} - Date & Time", f"Call {i} - Status",
-                f"Call {i} - Response", f"Call {i} - Remarks"
-            ]
-        headers = base_headers + call_headers
-        ws.append(headers)
+        for c in logs[-EXPORT_MAX_CALL_COLUMNS:]:
+            row += [format_ist(c.get("CreatedAt")), c.get("CallStatus"),
+                    c.get("CustomerResponse"), c.get("CallerRemarks")]
+        row += ["-"] * (len(headers) - len(row))
+        fill = alt_fill if n % 2 else None
+        ws.append([cell(v, fill) for v in row])
+        if n % 500 == 0:
+            progress(40 + int(50 * n / len(prepared)))
 
-        header_fill = PatternFill(start_color="2D3142", end_color="2D3142", fill_type="solid")
-        header_font = Font(color="FFFFFF", bold=True, size=11)
-        thin = Side(style="thin", color="D1D5DB")
-        thin_border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    progress(92)
+    wb.save(out_path)
+    return len(prepared)
 
-        for col_idx in range(1, len(headers) + 1):
-            cell = ws.cell(row=1, column=col_idx)
-            cell.fill = header_fill
-            cell.font = header_font
-            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-            cell.border = thin_border
-        ws.row_dimensions[1].height = 28
 
-        accent_fill = PatternFill(start_color="FDF1EB", end_color="FDF1EB", fill_type="solid")
-        for r_idx, row in enumerate(rows, start=2):
-            base_values = [
-                row["name"], row["phone"], row["type"], row["location"], row["property"],
-                row["budget"], row["assigned_to"], row["call_status"], row["interest_level"],
-                row["next_followup"], row["next_call_date"], row["total_calls"]
-            ]
-            call_values = []
-            for c in row["calls"]:
-                call_values += [
-                    format_ist(c.get("CreatedAt")),
-                    c.get("CallStatus", "-"),
-                    c.get("CustomerResponse", "-"),
-                    c.get("CallerRemarks", "-")
-                ]
-            call_values += ["-"] * (len(call_headers) - len(call_values))
-
-            full_row = base_values + call_values
-            for col_idx, val in enumerate(full_row, start=1):
-                cell = ws.cell(row=r_idx, column=col_idx, value=val)
-                cell.border = thin_border
-                cell.alignment = Alignment(vertical="center", wrap_text=True)
-                if r_idx % 2 == 0:
-                    cell.fill = accent_fill
-
-        widths = [22, 16, 10, 18, 16, 14, 16, 20, 14, 18, 14, 10] + [20, 16, 18, 22] * max_calls
-        for i, w in enumerate(widths, start=1):
-            ws.column_dimensions[get_column_letter(i)].width = w
-
-        ws.freeze_panes = "A2"
-        ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}1"
-
-        if skipped:
-            print(f"[export] Completed with {skipped} row(s) skipped out of {len(leads_input)} requested")
-
-        buffer = io.BytesIO()
-        wb.save(buffer)
-        buffer.seek(0)
-
-        filename = f"Leads_Export_{datetime.utcnow().strftime('%Y%m%d_%H%M')}.xlsx"
-        return send_file(
-            buffer,
-            as_attachment=True,
-            download_name=filename,
-            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        )
-
+def _run_export_job(job_id, data, path):
+    def update(**fields):
+        fields["updatedAt"] = datetime.utcnow()
+        export_jobs_collection.update_one({"_id": job_id}, {"$set": fields})
+    try:
+        total = build_leads_export(data, path, lambda p: update(progress=p))
+        update(status="done", progress=100, total=total)
     except Exception as e:
         import traceback
         traceback.print_exc()
-        return jsonify({"error": str(e)}), 500
+        update(status="failed", error=str(e)[:300])
+
+
+def _get_my_export_job(job_id):
+    return export_jobs_collection.find_one({"_id": job_id, "userId": session.get("user_id")})
+
+
+@app.route("/api/export-leads", methods=["POST"])
+def export_leads():
+    if session.get("role") not in ("admin", "emp"):
+        return jsonify({"success": False, "message": "Staff only"}), 403
+
+    for name in os.listdir(EXPORT_DIR):   # remove files older than 24h
+        old = os.path.join(EXPORT_DIR, name)
+        try:
+            if time.time() - os.path.getmtime(old) > EXPORT_KEEP_SECONDS:
+                os.remove(old)
+        except OSError:
+            pass
+
+    data = request.json or {}
+    job_id = secrets.token_hex(12)
+    now = datetime.utcnow()
+    export_jobs_collection.insert_one({
+        "_id": job_id, "userId": session.get("user_id"), "status": "running", "progress": 0,
+        "fileName": f"Leads_Export_{get_ist_now().strftime('%Y%m%d_%H%M')}.xlsx",
+        "createdAt": now, "updatedAt": now
+    })
+    threading.Thread(target=_run_export_job,
+                     args=(job_id, data, os.path.join(EXPORT_DIR, f"{job_id}.xlsx")),
+                     daemon=True, name="lead-export").start()
+    return jsonify({"success": True, "jobId": job_id}), 202
+
+
+@app.route("/api/export-leads/status/<job_id>", methods=["GET"])
+def export_leads_status(job_id):
+    job = _get_my_export_job(job_id)
+    if not job:
+        return jsonify({"success": False, "message": "Export not found"}), 404
+    if job["status"] == "running" and datetime.utcnow() - job["updatedAt"] > timedelta(minutes=10):
+        job.update(status="failed", error="Export was interrupted, please try again")
+    return jsonify({"success": True, "status": job["status"],
+                    "progress": job.get("progress", 0), "error": job.get("error")}), 200
+
+
+@app.route("/api/export-leads/download/<job_id>", methods=["GET"])
+def export_leads_download(job_id):
+    job = _get_my_export_job(job_id)
+    path = os.path.join(EXPORT_DIR, f"{job_id}.xlsx")
+    if not job or job["status"] != "done" or not os.path.exists(path):
+        return jsonify({"success": False, "message": "File not ready or expired"}), 404
+    return send_file(path, as_attachment=True, download_name=job["fileName"],
+                     mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
 #wp templetes
