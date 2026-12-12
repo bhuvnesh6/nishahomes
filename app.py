@@ -4121,6 +4121,128 @@ def export_leads_download(job_id):
                      mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
+
+# ===== INVENTORY / PROJECTS EXCEL EXPORT =====
+def build_inventory_export(query, out_path, progress):
+    docs = list(projects_collection.find(query, {"embedding": 0}).sort("createdAt", -1))
+    if not docs:
+        raise ValueError("No listings found to export")
+
+    base_url = os.getenv("PUBLIC_BASE_URL", "https://crm.nishahomes.com").rstrip("/")
+    headers = ["Type", "Name", "Deal Type", "Listing Basis", "Property Type", "Location",
+               "Configuration", "Furnishing", "Possession", "Carpet Area", "Super Area", "Area Unit",
+               "Floor", "Bathrooms", "Facing", "Parking", "Price", "Status", "Stage",
+               "Description", "Quick Notes", "Owner Name", "Owner Number", "Dealer Name",
+               "Dealer Phone", "Created At", "View Link", "Brochure PDF", "Banner",
+               "All Photos", "Videos", "Map Link", "Landing Page"]
+    link_headers = {"View Link", "Brochure PDF", "Banner", "Map Link", "Landing Page"}
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Inventory"
+    head_fill = PatternFill(start_color="2D3142", end_color="2D3142", fill_type="solid")
+    for col, title in enumerate(headers, start=1):
+        c = ws.cell(row=1, column=col, value=title)
+        c.fill = head_fill
+        c.font = Font(color="FFFFFF", bold=True)
+        ws.column_dimensions[get_column_letter(col)].width = 45 if title in (
+            "Description", "All Photos", "Videos") else 20
+
+    for n, d in enumerate(docs, start=1):
+        media = d.get("mediaUrls") or [d.get("mediaUrl") or d.get("img")]
+        photos, videos = _classify_media_urls(media)
+        videos += d.get("videoLinks") or []
+        view = (f"{base_url}/view/{d['uniqueId']}"
+                if d.get("uniqueId") and d.get("status") == "approved" else None)
+        values = [
+            "Project" if d.get("kind") == "project" else "Inventory",
+            d.get("name"), d.get("dealType"), d.get("listingBasis"),
+            d.get("propertyType") or d.get("category"), d.get("location"),
+            d.get("configuration"), d.get("furnishing"), d.get("possession"),
+            d.get("carpetArea"), d.get("superArea"), d.get("areaUnit"),
+            d.get("floor"), d.get("bathrooms"), d.get("facing"), d.get("parking"),
+            d.get("budget") or d.get("startingPrice"), d.get("status"), d.get("stage"),
+            d.get("description"), d.get("quickNotes"), d.get("ownerName"),
+            str(d.get("ownerNumber") or ""), d.get("dealerName"), d.get("dealerPhone"),
+            format_ist(d.get("createdAt")), view, d.get("pdfUrl"),
+            d.get("bannerUrl") or d.get("img"),
+            "\n".join(photos), "\n".join(videos), d.get("mapLink"), d.get("landingPageLink"),
+        ]
+        for col, value in enumerate(values, start=1):
+            c = ws.cell(row=n + 1, column=col, value=_xl(value))
+            if isinstance(c.value, str):
+                c.data_type = "s"   # never treat user text as a formula
+            c.alignment = Alignment(vertical="top", wrap_text=True)
+            if headers[col - 1] in link_headers and str(c.value).startswith("http"):
+                c.hyperlink = c.value
+                c.font = Font(color="0563C1", underline="single")
+        if n % 100 == 0:
+            progress(int(90 * n / len(docs)))
+
+    ws.freeze_panes = "C2"
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{len(docs) + 1}"
+    wb.save(out_path)
+
+
+def _run_inventory_export(job_id, query, path):
+    def update(**fields):
+        fields["updatedAt"] = datetime.utcnow()
+        export_jobs_collection.update_one({"_id": job_id}, {"$set": fields})
+    try:
+        build_inventory_export(query, path, lambda p: update(progress=p))
+        update(status="done", progress=100)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        update(status="failed", error=str(e)[:300])
+
+
+@app.route("/api/projects/export", methods=["POST"])
+def export_inventory():
+    if not session.get("user_id"):
+        return jsonify({"success": False, "message": "Login required"}), 401
+    try:
+        ids = [ObjectId(i) for i in (request.json or {}).get("ids", [])]
+    except Exception:
+        return jsonify({"success": False, "message": "Invalid listing id"}), 400
+    if not ids:
+        return jsonify({"success": False, "message": "Nothing to export"}), 400
+
+    query = {"_id": {"$in": ids}}
+    if session.get("role") == "partner":
+        query["ownerNumber"] = session.get("employee_number")
+
+    for name in os.listdir(EXPORT_DIR):   # remove files older than 24h
+        old = os.path.join(EXPORT_DIR, name)
+        try:
+            if time.time() - os.path.getmtime(old) > EXPORT_KEEP_SECONDS:
+                os.remove(old)
+        except OSError:
+            pass
+
+    job_id = secrets.token_hex(12)
+    now = datetime.utcnow()
+    export_jobs_collection.insert_one({
+        "_id": job_id, "userId": session.get("user_id"), "status": "running", "progress": 0,
+        "fileName": f"Inventory_Export_{get_ist_now().strftime('%Y%m%d_%H%M')}.xlsx",
+        "createdAt": now, "updatedAt": now
+    })
+    threading.Thread(target=_run_inventory_export,
+                     args=(job_id, query, os.path.join(EXPORT_DIR, f"{job_id}.xlsx")),
+                     daemon=True, name="inventory-export").start()
+    return jsonify({"success": True, "jobId": job_id}), 202
+
+
+# under /api/projects so partners are allowed to reach them
+@app.route("/api/projects/export/status/<job_id>", methods=["GET"])
+def export_inventory_status(job_id):
+    return export_leads_status(job_id)
+
+
+@app.route("/api/projects/export/download/<job_id>", methods=["GET"])
+def export_inventory_download(job_id):
+    return export_leads_download(job_id)
+
 #wp templetes
 
 @app.route("/api/wp-template", methods=["POST"])

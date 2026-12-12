@@ -995,6 +995,7 @@ function inventoryTabHTML(){
       <button class="filter-chip ${currentCategory==='all'?'active':''}" data-cat="all">All</button>
       ${cats.map(c=>`<button class="filter-chip ${currentCategory===c?'active':''}" data-cat="${esc(c)}">${esc(c)}</button>`).join('')}
     </div></div>`;
+  html += `<div style="margin-bottom:16px"><button class="topbar-btn" style="display:inline-flex" onclick="exportListings(this,false)">⬇ Export Excel</button></div>`;
   html += `<div class="projects-grid" id="projectsGrid"></div>`;
   return html;
 }
@@ -1583,6 +1584,7 @@ function projectsTabHTML(){
       <button class="filter-chip ${projCurrentCategory==='all'?'active':''}" data-pcat="all">All</button>
       ${cats.map(c=>`<button class="filter-chip ${projCurrentCategory===c?'active':''}" data-pcat="${esc(c)}">${esc(c)}</button>`).join('')}
     </div></div>`;
+  html += `<div style="margin-bottom:16px"><button class="topbar-btn" style="display:inline-flex" onclick="exportListings(this,true)">⬇ Export Excel</button></div>`;
   html += `<div class="projects-grid" id="projectsGridV2"></div>`;
   return html;
 }
@@ -1607,6 +1609,45 @@ function renderProjectsGridV2(){
   if(filtered.length===0){ grid.innerHTML = `<div class="empty-state"><div class="empty-state-icon">🏙️</div><h3>No projects yet</h3><p>Click "Manage Project" to add your first one</p></div>`; return; }
   grid.innerHTML = filtered.map(projectCardHTML).join('');
   bindProjectCardActions();
+}
+
+/* ===================== EXCEL EXPORT ===================== */
+function visibleListings(isProject){
+  const q = (document.getElementById(isProject ? 'projSearchInput' : 'searchInput')?.value || '').toLowerCase();
+  const chosen = isProject ? projCurrentCategory : currentCategory;
+  return allProjects.filter(p=>{
+    if((p.kind === 'project') !== isProject) return false;
+    const cat = isProject ? (p.propertyType || p.category) : p.category;
+    if(chosen !== 'all' && cat !== chosen) return false;
+    return !q || (p.name||'').toLowerCase().includes(q) || (p.location||'').toLowerCase().includes(q);
+  });
+}
+
+async function exportListings(btn, isProject){
+  const ids = visibleListings(isProject).map(p=>p._id);
+  if(!ids.length){ toast('Nothing to export'); return; }
+  const label = btn.textContent;
+  btn.disabled = true; btn.textContent = 'Preparing file…';
+  try{
+    const res = await fetch(`${BASE}/projects/export`, {
+      method:'POST', headers:{'Content-Type':'application/json'}, credentials:'include',
+      body: JSON.stringify({ ids })
+    });
+    const d = await res.json();
+    if(!d.success) throw new Error(d.message);
+    let job;
+    do{
+      await new Promise(r=>setTimeout(r, 2000));
+      job = await (await fetch(`${BASE}/projects/export/status/${d.jobId}`, { credentials:'include' })).json();
+      if(!job.success || job.status === 'failed') throw new Error(job.error || job.message);
+    }while(job.status !== 'done');
+    location.href = `${BASE}/projects/export/download/${d.jobId}`;
+  }catch(e){
+    console.error(e);
+    toast('Export failed: ' + e.message);
+  }finally{
+    btn.disabled = false; btn.textContent = label;
+  }
 }
 
 /* ===================== REQUIREMENTS TAB ===================== */
